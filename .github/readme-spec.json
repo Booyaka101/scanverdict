@@ -1,0 +1,88 @@
+{
+  "title": "scanverdict",
+  "repo_slug": "scanverdict",
+  "category": "VIDEO / RESTORATION",
+  "meta_right": "v1.1.1 · PYTHON 3.11+ · MIT",
+  "tagline": "Detect true video scan type and cadence from decoded pixels, then prove the filter chain works.",
+  "schematic": "media",
+  "status": "ok",
+  "metrics": [
+    ["VERDICTS", "6 scan types + mixed"],
+    ["DEPENDENCIES", "numpy + ffmpeg"],
+    ["DEFAULT SCAN", "12 x 120 frames"],
+    ["PYTHON", "3.11+ / Win exe"]
+  ],
+  "buttons": [
+    {"label": "INSTALL / PYPI", "primary": true},
+    {"label": "RELEASE v1.1.1", "primary": false},
+    {"label": "QUICK START", "primary": false}
+  ],
+  "pipeline": [
+    {
+      "title": "Probe",
+      "lines": ["ffprobe header", "fps, field order, VFR"]
+    },
+    {
+      "title": "Sample",
+      "lines": ["12 x 120 gray8 spans", "crop bars, keep rows"]
+    },
+    {
+      "title": "Measure",
+      "lines": ["combing & field match", "dup & blend residual"],
+      "accent": true
+    },
+    {
+      "title": "Classify",
+      "lines": ["reconcile windows", "flag header mismatch"]
+    },
+    {
+      "title": "Verify",
+      "lines": ["run ffmpeg fix chain", "check comb reduction"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "FIXTURE VERIFY & I7 BENCH",
+    "rows": [
+      {
+        "label": "telecine comb drop",
+        "pct": 0.983,
+        "value": "238 -> 4 (-98.3%)",
+        "tone": "forest"
+      },
+      {
+        "label": "interlaced comb drop",
+        "pct": 0.989,
+        "value": "560 -> 6 (-98.9%)",
+        "tone": "forest"
+      },
+      {
+        "label": "full scan DVD (i7)",
+        "pct": 0.84,
+        "value": "2.1x realtime",
+        "tone": "accent"
+      },
+      {
+        "label": "full scan 1080p30 (i7)",
+        "pct": 0.304,
+        "value": "0.76x realtime",
+        "tone": "neutral"
+      }
+    ]
+  },
+  "demo": {
+    "title": "scanverdict · bash",
+    "lines": [
+      {"kind": "cmd", "text": "scanverdict tests/fixtures/telecine.mkv"},
+      {"kind": "accent", "text": "verdict: telecine_3_2 (confidence high)"},
+      {"kind": "out", "text": "container says: progressive (disagrees)"},
+      {"kind": "out", "text": "cadence: 3:2, phase 2, consistent across 4/4 windows"},
+      {"kind": "dim", "text": "ffmpeg -i tests/fixtures/telecine.mkv -vf fieldmatch=order=tff,decimate -c:v libx264 out.mkv"},
+      {"kind": "ok", "text": "verified: combed blocks 238 -> 4 (-98.3%), 29.97 -> 23.976 fps"},
+      {"kind": "dim", "text": "frame count 360 -> 288 as expected for 3:2"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "scanverdict"
+  }
+}
