@@ -2,7 +2,7 @@
 
 Every option spelling here comes from the ffmpeg filter reference (bwdif 11.19,
 decimate 11.56, fieldmatch 11.93, telecine 11.252, tinterlace 11.258) and from
-the VIVTC and VapourSynth-Bwdif readmes, not from memory.
+the VIVTC, vapoursynth-tivtc and VapourSynth-Bwdif readmes, not from memory.
 """
 
 from __future__ import annotations
@@ -158,12 +158,133 @@ def _srestore(path: str, order_bit: int, frate: float) -> str:
     )
 
 
+_HYBRID_NTSC_OTHERS = frozenset({PROGRESSIVE, INTERLACED_TFF, INTERLACED_BFF})
+_HYBRID_NTSC_ALLOWED = _HYBRID_NTSC_OTHERS | {TELECINE_3_2}
+
+
+def is_hybrid_ntsc(verdict: FileVerdict, probe_info: Probe) -> bool:
+    """True when a mixed ~29.97 fps stream mixes 3:2 telecine with 30p/30i video."""
+    if verdict.label != MIXED:
+        return False
+    if not (29.5 <= probe_info.fps <= 30.5):
+        return False
+    labels = {w.label for w in verdict.windows if w.label != UNDETERMINED}
+    labels |= {s.label for s in verdict.segments if s.label != UNDETERMINED}
+    return (
+        TELECINE_3_2 in labels
+        and bool(labels & _HYBRID_NTSC_OTHERS)
+        and labels.issubset(_HYBRID_NTSC_ALLOWED)
+    )
+
+
+def _hybrid_ntsc_filters(field_order: str | None) -> list[str]:
+    order = field_order or "tff"
+    return [
+        f"fieldmatch=order={order}",
+        "bwdif=mode=send_frame:deint=interlaced",
+        "decimate",
+    ]
+
+
+def _vapoursynth_hybrid_ntsc(path: str, field_order: str | None) -> str:
+    """Verified two-pass VFR IVTC workflow using vapoursynth-tivtc."""
+    order_bit = 0 if field_order == "bff" else 1
+    order_note = "0 = bottom field first" if order_bit == 0 else "1 = top field first"
+    return (
+        "# Hybrid NTSC (24p telecine + 30p/30i) two-pass VFR IVTC via vapoursynth-tivtc.\n"
+        "# Install plugin: vsrepo install tivtc  (or: pip install vapoursynth-tivtc)\n"
+        "# Pass 1 writes matches.txt and metrics.txt (e.g. vspipe -p script.vpy .).\n"
+        "# Then set PASS = 2, encode the output, and mux VFR timestamps with:\n"
+        "#   mkvmerge -o out_vfr.mkv --timestamps 0:timestamps.txt encoded.mkv\n"
+        f"{_vs_source(path)}\n"
+        "PASS = 1  # switch to 2 after pass 1 finishes\n"
+        "\n"
+        "if PASS == 1:\n"
+        f"    matched = core.tivtc.TFM(clip, order={order_bit}, output=\"matches.txt\")"
+        f"  # {order_note}\n"
+        "    out = core.tivtc.TDecimate(matched, mode=4, output=\"metrics.txt\")\n"
+        "else:\n"
+        f"    matched = core.tivtc.TFM(clip, order={order_bit}, input=\"matches.txt\")\n"
+        "    out = core.tivtc.TDecimate(\n"
+        "        matched,\n"
+        "        mode=5,\n"
+        "        hybrid=2,\n"
+        "        input=\"metrics.txt\",\n"
+        "        tfmIn=\"matches.txt\",\n"
+        "        mkvOut=\"timestamps.txt\",\n"
+        "        tcfv1=0,  # v2 timestamps for mkvmerge\n"
+        "    )\n"
+        "out.set_output()\n"
+    )
+
+
+def _segment_vs_lines(
+    seg: Segment,
+    start_f: int,
+    end_f: int,
+    order_bit: int,
+    order_note: str,
+) -> list[str]:
+    lines = [
+        f"# {seg.start:.3f}s - {seg.end:.3f}s ({seg.label})",
+        f"part = clip[{start_f}:{end_f}]",
+    ]
+    if seg.label == TELECINE_3_2:
+        lines.append(f"part = core.vivtc.VFM(part, order={order_bit})  # {order_note}")
+        lines.append("part = core.vivtc.VDecimate(part)")
+    elif seg.label == PULLDOWN_2_2:
+        lines.append(f"part = core.vivtc.VFM(part, order={order_bit})  # {order_note}")
+        lines.append("part = core.vivtc.VDecimate(part, cycle=2)")
+    elif seg.label in (INTERLACED_TFF, INTERLACED_BFF):
+        field = 3 if seg.label == INTERLACED_TFF else 2
+        side = "top" if field == 3 else "bottom"
+        lines.append(
+            f"part = core.bwdif.Bwdif(part, field={field})"
+            f"  # {field} = double rate, starts with the {side} field"
+        )
+    elif seg.label == FIELD_BLENDED:
+        lines.append("part = haf.srestore(part, frate=23.976)")
+    elif seg.label == UNDETERMINED:
+        lines.append("# undetermined segment; passed through untouched, inspect before encoding")
+    lines.append("parts.append(part)")
+    return lines
+
+
+def _vapoursynth_splice(
+    path: str, segs: list[Segment], field_order: str | None, fps: float
+) -> str:
+    """Runnable per-segment VapourSynth script splicing mixed-cadence spans."""
+    order_bit = 0 if field_order == "bff" else 1
+    order_note = "0 = bottom field first" if order_bit == 0 else "1 = top field first"
+    needs_srestore = any(s.label == FIELD_BLENDED for s in segs)
+    header_lines = [
+        "# Segment-by-segment VapourSynth splice from --full scan.",
+        "# mismatch=True preserves each segment's native rate as VFR output.",
+        "# Mux as VFR (e.g. encode segments separately or mux with timestamps),",
+        "# or align every part to one CFR rate (e.g. core.std.ChangeFPS) before Splice.",
+    ]
+    if needs_srestore:
+        header_lines.append("# srestore lives in havsfunc 33: pip install havsfunc==33")
+    head = _vs_source(path, "import havsfunc as haf" if needs_srestore else "")
+    body = ["\n".join(header_lines), head, "parts = []", ""]
+    for seg in segs:
+        start_f = round(seg.start * fps)
+        end_f = max(start_f + 1, round(seg.end * fps))
+        body.extend(_segment_vs_lines(seg, start_f, end_f, order_bit, order_note))
+        body.append("")
+    body.append("out = core.std.Splice(parts, mismatch=True)")
+    body.append("out.set_output()")
+    return "\n".join(body) + "\n"
+
+
 def _vapoursynth(
     label: str,
     path: str,
     field_order: str | None,
     out_fps: Fraction | None,
     blend: FrameBlend | None = None,
+    verdict: FileVerdict | None = None,
+    probe_info: Probe | None = None,
 ) -> str:
     order_bit = 0 if field_order == "bff" else 1
     order_note = "0 = bottom field first" if order_bit == 0 else "1 = top field first"
@@ -203,6 +324,15 @@ def _vapoursynth(
         )
     if label == FIELD_BLENDED:
         return _srestore(path, order_bit, 23.976)
+    if label == MIXED:
+        if verdict is not None and verdict.segments and probe_info is not None:
+            return _vapoursynth_splice(path, verdict.segments, field_order, probe_info.fps)
+        if verdict is not None and probe_info is not None and is_hybrid_ntsc(verdict, probe_info):
+            return _vapoursynth_hybrid_ntsc(path, field_order)
+        return (
+            "# Mixed content: run scanverdict --full to generate a timed VapourSynth\n"
+            "# segment-splice script for each part."
+        )
     return "# No snippet: scanverdict will not guess at a chain it cannot justify."
 
 
@@ -259,11 +389,35 @@ def recommend(verdict: FileVerdict, probe_info: Probe) -> Recommendation:
             "clean frames survive between the blends and interpolates where they do not."
         )
     elif label == MIXED:
-        summary = (
-            "the file is not one thing: its parts need different chains. Cut it on the "
-            "boundaries listed here and treat each part separately, or do the whole "
-            "thing in VapourSynth and splice."
-        )
+        hybrid = is_hybrid_ntsc(verdict, probe_info)
+        if verdict.segments:
+            summary = (
+                "the file is not one thing: its parts need different chains. Cut it on the "
+                "boundaries listed here and treat each part separately, or run the "
+                "VapourSynth segment-splice script below."
+            )
+            caveats.append(
+                "core.std.Splice(parts, mismatch=True) produces a VFR clip when segments "
+                "have different output rates; mux with VFR timestamps or align rates to "
+                "CFR (e.g. core.std.ChangeFPS) before splicing."
+            )
+        elif hybrid:
+            summary = (
+                "hybrid NTSC (3:2 telecine mixed with 30p/30i video): use the two-pass "
+                "vapoursynth-tivtc VFR workflow below to preserve both rates, or the "
+                "single-pass ffmpeg fallback when CFR 23.976 output is acceptable."
+            )
+            caveats.append(
+                "The ffmpeg fallback decimates the whole stream to 23.976 fps, which "
+                "judders on true 30i/30p sections; use the two-pass TIVTC VFR workflow "
+                "or --full segment splicing to keep native motion."
+            )
+        else:
+            summary = (
+                "the file is not one thing: its parts need different chains. Cut it on the "
+                "boundaries listed here and treat each part separately, or do the whole "
+                "thing in VapourSynth and splice."
+            )
     else:
         summary = (
             "no recommendation. scanverdict could not tell what this is, and a wrong "
@@ -283,12 +437,24 @@ def recommend(verdict: FileVerdict, probe_info: Probe) -> Recommendation:
             f"{probe_info.r_frame_rate}."
         )
 
+    ffmpeg_filters = (
+        _hybrid_ntsc_filters(verdict.field_order)
+        if label == MIXED and is_hybrid_ntsc(verdict, probe_info)
+        else filters
+    )
+
     return Recommendation(
         label=label,
         filters=filters,
-        ffmpeg=_ffmpeg_command(probe_info.path, filters),
+        ffmpeg=_ffmpeg_command(probe_info.path, ffmpeg_filters),
         vapoursynth=_vapoursynth(
-            label, probe_info.path, verdict.field_order, out_fps, verdict.frame_blend
+            label,
+            probe_info.path,
+            verdict.field_order,
+            out_fps,
+            verdict.frame_blend,
+            verdict=verdict,
+            probe_info=probe_info,
         ),
         summary=summary,
         frame_ratio=ratio,
