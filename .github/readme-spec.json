@@ -2,7 +2,7 @@
   "title": "scanverdict",
   "repo_slug": "scanverdict",
   "category": "VIDEO / RESTORATION",
-  "meta_right": "v1.1.1 · PYTHON 3.11+ · MIT",
+  "meta_right": "v1.2.0 · PYTHON 3.11+ · MIT",
   "tagline": "Detect true video scan type and cadence from decoded pixels, then prove the filter chain works.",
   "schematic": "media",
   "status": "ok",
@@ -14,7 +14,7 @@
   ],
   "buttons": [
     {"label": "INSTALL / PYPI", "primary": true},
-    {"label": "RELEASE v1.1.1", "primary": false},
+    {"label": "RELEASE v1.2.0", "primary": false},
     {"label": "QUICK START", "primary": false}
   ],
   "pipeline": [

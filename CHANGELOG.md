@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.2.0 - 2026-12-25
+
+### Added
+
+- Deterministic pure-NumPy scene-cut detection (`detect_scene_cuts`) combining consecutive-frame
+  MAD against a local rolling median and 16-bin normalized grayscale histogram L1 shift over
+  2x2 quadrants, rejecting camera pans and slow fades while catching cuts between shots with
+  similar overall exposure.
+- Scene-snapped `--full` segment boundaries. During `--full` scans, per-window and inter-window
+  seam cuts are tracked so transitions between adjacent segments (including single-window
+  `undetermined` bridges that straddle a cut) snap to the strongest nearby scene cut instead
+  of stopping on a window edge. Exposes `boundary_precision` (`scene-cut` or `window`) in JSON
+  and text output.
+- Runnable VapourSynth and ffmpeg recommendations for `mixed` verdicts:
+  - With `--full` segments populated, emits a complete VapourSynth script that trims each span
+    (`clip[start_f:end_f]`), applies its verified `vivtc.VFM`/`VDecimate`, `bwdif.Bwdif`,
+    `srestore`, or passthrough chain, and splices with `core.std.Splice(parts, mismatch=True)`
+    plus VFR muxing vs CFR frame-rate alignment notes.
+  - For hybrid NTSC streams (3:2 telecine mixed with 30p/30i at ~29.97 fps), emits a two-pass
+    `vapoursynth-tivtc` VFR workflow (`core.tivtc.TFM` + `TDecimate(mode=4)` pass 1 into
+    `TDecimate(mode=5, hybrid=2, mkvOut="timestamps.txt", tcfv1=0)` pass 2 + `mkvmerge
+    --timestamps 0:timestamps.txt`) and a single-pass ffmpeg fallback
+    (`fieldmatch=order=...,bwdif=mode=send_frame:deint=interlaced,decimate`).
+- Two real ffmpeg montage fixtures (`montage.mkv` with 35-frame cuts and
+  `montage_blend2425.mkv`, the same montage blended 24 to 25 fps) plus unit and integration
+  suites in `tests/test_scenecut_blend.py` and `tests/test_hybrid_recommend.py`.
+
+### Fixed
+
+- Cut-aware `blend_solve` and within-shot `blend_period`. Triples straddling a detected scene
+  cut are marked invalid instead of producing bogus blend residuals, and `blend_period` now
+  splits residuals into contiguous within-shot runs, centres each run independently, and pools
+  overlap-normalised autocorrelation across same-shot pairs only (requiring at least 45 valid
+  overlap pairs). Cut-up 24p montages no longer fabricate cut-spacing cycles, short jump-cut
+  and strobe sequences return `None` without dividing by zero, and cut-up 24 to 25 blended
+  footage recovers `period = 25`.
+- `--full` segment lists now extend the final segment to the probed duration when `plan()`
+  skipped a runt tail shorter than one window, so emitted cut lists and VapourSynth trims do
+  not drop the last second of a file.
+
 ## 1.1.1 - 2026-09-21
 
 ### Fixed
