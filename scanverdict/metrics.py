@@ -6,6 +6,7 @@ arrays. Nothing in this module knows what a verdict is.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,6 +17,12 @@ BLOCK_MIN_COMBED = 12       # a block is combed when it holds more than this
 BLEND_RESIDUAL_MAX = 4.0
 BLEND_ALPHA_MIN, BLEND_ALPHA_MAX = 0.2, 0.8
 BLACK_LEVEL = 16            # letterbox bars are never brighter than this
+
+SCENE_CUT_MAD_MIN = 18.0
+SCENE_CUT_MAD_RATIO = 3.5
+SCENE_CUT_HIST_L1 = 0.35
+_SCENE_CUT_MEDIAN_RADIUS = 7
+_HIST_BINS = 16
 
 # idet's own constants, read from libavfilter/vf_idet.c.
 IDET_INTL_THRES = 1.04
@@ -145,6 +152,82 @@ def frame_diff(frames: np.ndarray) -> np.ndarray:
     return out
 
 
+def _quadrant_hists(frame: np.ndarray) -> np.ndarray:
+    """16-bin normalized grayscale histograms over 2x2 quadrants (or whole frame if tiny).
+
+    Using 2x2 quadrants keeps spatial layout visible so hard cuts between two
+    shots with similar global exposure still produce a clear L1 shift while
+    pans and slow fades stay low.
+    """
+    if frame.dtype != np.uint8:
+        frame = np.clip(frame, 0, 255).astype(np.uint8)
+    h, w = frame.shape
+    if h < 2 or w < 2:
+        counts = np.bincount((frame >> 4).ravel(), minlength=_HIST_BINS).astype(np.float64)
+        return (counts / max(1, frame.size))[None]
+    mh, mw = h // 2, w // 2
+    out = np.empty((4, _HIST_BINS), dtype=np.float64)
+    quads = (
+        frame[:mh, :mw],
+        frame[:mh, mw:],
+        frame[mh:, :mw],
+        frame[mh:, mw:],
+    )
+    for idx, q in enumerate(quads):
+        out[idx] = np.bincount((q >> 4).ravel(), minlength=_HIST_BINS) / q.size
+    return out
+
+
+def is_scene_cut_pair(
+    prev_frame: np.ndarray, next_frame: np.ndarray, local_median_mad: float
+) -> tuple[bool, float]:
+    """Test a single consecutive frame pair against the scene-cut thresholds."""
+    mad = float(np.abs(next_frame.astype(np.int16) - prev_frame.astype(np.int16)).mean())
+    if mad <= max(SCENE_CUT_MAD_MIN, SCENE_CUT_MAD_RATIO * local_median_mad):
+        return False, mad
+    h0 = _quadrant_hists(prev_frame)
+    h1 = _quadrant_hists(next_frame)
+    hist_l1 = float(np.abs(h1 - h0).sum(axis=1).mean())
+    return hist_l1 > SCENE_CUT_HIST_L1, mad
+
+
+def detect_scene_cuts(frames: np.ndarray, mad: np.ndarray | None = None) -> np.ndarray:
+    """Boolean mask of length len(frames) - 1 marking hard scene cuts between i and i + 1."""
+    frames = np.asarray(frames)
+    n = len(frames)
+    if n < 2:
+        return np.zeros(0, dtype=bool)
+    if mad is None:
+        mad = frame_diff(frames)
+    m = len(mad)
+    local_median = np.zeros(m, dtype=np.float64)
+    if m > 1:
+        r = _SCENE_CUT_MEDIAN_RADIUS
+        for i in range(m):
+            left = mad[max(0, i - r) : i]
+            right = mad[i + 1 : min(m, i + r + 1)]
+            neighbours = np.concatenate((left, right)) if left.size and right.size else (
+                left if left.size else right
+            )
+            local_median[i] = float(np.median(neighbours))
+
+    mad_hits = mad > np.maximum(SCENE_CUT_MAD_MIN, SCENE_CUT_MAD_RATIO * local_median)
+    if not mad_hits.any():
+        return np.zeros(m, dtype=bool)
+
+    cuts = np.zeros(m, dtype=bool)
+    cache: dict[int, np.ndarray] = {}
+    for i in np.flatnonzero(mad_hits):
+        idx = int(i)
+        if idx not in cache:
+            cache[idx] = _quadrant_hists(frames[idx])
+        if idx + 1 not in cache:
+            cache[idx + 1] = _quadrant_hists(frames[idx + 1])
+        hist_l1 = float(np.abs(cache[idx + 1] - cache[idx]).sum(axis=1).mean())
+        cuts[idx] = hist_l1 > SCENE_CUT_HIST_L1
+    return cuts
+
+
 @dataclass
 class Blend:
     """Least-squares solve of f_i = a*f_{i-1} + (1-a)*f_{i+1} per interior frame."""
@@ -154,7 +237,7 @@ class Blend:
     blended: np.ndarray  # bool
 
 
-def blend_solve(frames: np.ndarray) -> Blend:
+def blend_solve(frames: np.ndarray, cuts: np.ndarray | None = None) -> Blend:
     n = len(frames)
     if n < 3:
         z = np.zeros(0)
@@ -180,6 +263,13 @@ def blend_solve(frames: np.ndarray) -> Blend:
         # A frozen triple has no blend to solve for; leave its residual at inf.
         residual[start:stop] = np.where(moving, rms, np.inf)
 
+    if cuts is not None:
+        cuts_arr = np.asarray(cuts, dtype=bool)
+        if len(cuts_arr) != n - 1:
+            raise ValueError(f"cuts must have length {n - 1}, got {len(cuts_arr)}")
+        invalid = cuts_arr[:-1] | cuts_arr[1:]
+        residual[invalid] = np.inf
+
     blended = (
         (residual < BLEND_RESIDUAL_MAX)
         & (alpha > BLEND_ALPHA_MIN)
@@ -197,7 +287,7 @@ BLEND_RIPPLE_MIN = 0.20
 BLEND_PERIOD_AC = 0.35
 BLEND_PERIOD_PROMINENCE = 0.45
 BLEND_HARMONIC = 0.75   # of the candidate's own score
-_BLEND_PERIOD_SAMPLES = 90
+BLEND_PERIOD_MIN_PAIRS = 45
 _BLEND_LAG_MIN = 3      # searched but never reported, so peaks at MIN have a slope either side
 
 
@@ -209,53 +299,100 @@ class BlendPeriod:
     prominence: float  # how far the peak stands above the trend around it
 
 
-def _autocorrelation(centred: np.ndarray, lags: np.ndarray) -> np.ndarray:
-    """Correlation at each lag, each normalised by the energy it actually overlaps.
+def valid_residual_runs(blend: Blend, cuts: np.ndarray | None = None) -> list[np.ndarray]:
+    """Split finite blend residuals into contiguous within-shot runs."""
+    res = np.asarray(blend.residual, dtype=np.float64)
+    if not res.size:
+        return []
+    valid = np.isfinite(res)
+    if cuts is not None:
+        cuts_arr = np.asarray(cuts, dtype=bool)
+        if len(cuts_arr) == len(res) + 1:
+            valid &= ~(cuts_arr[:-1] | cuts_arr[1:])
+        elif len(cuts_arr) == len(res):
+            valid &= ~cuts_arr
+        else:
+            raise ValueError(
+                f"cuts must have length {len(res) + 1} or {len(res)}, got {len(cuts_arr)}"
+            )
+    if not valid.any():
+        return []
+    padded = np.concatenate(([False], valid, [False]))
+    edges = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1)
+    return [res[s:e] for s, e in zip(starts, ends, strict=True)]
 
-    Dividing every lag by the whole series energy instead makes the score fall
-    off with the lag on its own, which puts the maximum at the shortest lag
-    searched no matter what the content does.
+
+def _pooled_autocorrelation(
+    runs: list[np.ndarray], lags: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Overlap-normalised autocorrelation pooled over same-shot pairs only.
+
+    Each contiguous within-shot run is centred independently and only paired
+    with itself so scene cuts neither shift phase nor create cut-spacing peaks.
     """
-    out = np.empty(len(lags))
+    centred = [run - float(run.mean()) for run in runs if len(run) >= 2]
+    scores = np.zeros(len(lags), dtype=np.float64)
+    pair_counts = np.zeros(len(lags), dtype=np.int64)
     for i, k in enumerate(lags):
-        a, b = centred[: len(centred) - k], centred[k:]
-        scale = float(np.sqrt((a @ a) * (b @ b)))
-        out[i] = float(a @ b) / scale if scale > 0 else 0.0
-    return out
+        lag = int(k)
+        num = aa = bb = 0.0
+        pairs = 0
+        for c in centred:
+            if len(c) < lag + 2:
+                continue
+            a, b = c[:-lag], c[lag:]
+            num += float(a @ b)
+            aa += float(a @ a)
+            bb += float(b @ b)
+            pairs += len(a)
+        pair_counts[i] = pairs
+        scale = math.sqrt(aa * bb)
+        scores[i] = num / scale if scale > 0.0 else 0.0
+    return scores, pair_counts
 
 
-def blend_period(blend: Blend) -> BlendPeriod | None:
-    """Find a repeating cycle in the blend residual, or None if there is none.
+def lag_autocorrelation(runs: list[np.ndarray], lag: int) -> tuple[float, int]:
+    """Pooled within-shot autocorrelation and valid pair count at one lag."""
+    scores, counts = _pooled_autocorrelation(runs, np.array([lag], dtype=np.int64))
+    return float(scores[0]), int(counts[0])
 
-    A cycle shows up as a peak standing clear of the trend around it. Its
-    height on its own says nothing: ordinary footage correlates with itself
-    strongly at short lags and the correlation then decays, so a test on height
-    alone reports whatever the shortest lag searched happens to be.
-    """
-    r = blend.residual[np.isfinite(blend.residual)]
-    if len(r) < _BLEND_PERIOD_SAMPLES:
+
+def blend_period_from_runs(runs: list[np.ndarray]) -> BlendPeriod | None:
+    """Find a repeating cycle across contiguous within-shot residual runs."""
+    non_empty = [r for r in runs if len(r) > 0]
+    if not non_empty:
         return None
-    mean = float(r.mean())
-    if mean <= 0:
+    total_n = sum(len(r) for r in non_empty)
+    mean = sum(float(r.sum()) for r in non_empty) / total_n
+    if mean <= 0.0:
         return None
-    ripple = float(r.std()) / mean
+    within_ss = sum(float(((r - float(r.mean())) ** 2).sum()) for r in non_empty)
+    ripple = math.sqrt(within_ss / total_n) / mean
     if ripple < BLEND_RIPPLE_MIN:
         return None
-    centred = r - mean
-    if not centred.any():
-        return None
     lags = np.arange(_BLEND_LAG_MIN, BLEND_PERIOD_MAX + BLEND_PERIOD_MAX // 2 + 1)
-    scores = _autocorrelation(centred, lags)
+    scores, pair_counts = _pooled_autocorrelation(non_empty, lags)
+    if pair_counts.max(initial=0) < BLEND_PERIOD_MIN_PAIRS:
+        return None
 
     found: BlendPeriod | None = None
     best_prominence = BLEND_PERIOD_PROMINENCE
     for i, lag in enumerate(lags):
         if not BLEND_PERIOD_MIN <= lag <= BLEND_PERIOD_MAX:
             continue
+        if pair_counts[i] < BLEND_PERIOD_MIN_PAIRS:
+            continue
         if scores[i] < BLEND_PERIOD_AC or scores[i] <= scores[i - 1] or scores[i] < scores[i + 1]:
             continue
         span = max(2, int(lag) // 2)
-        left, right = scores[i - span:i], scores[i + 1:i + 1 + span]
+        left_scores = scores[i - span : i]
+        left_valid = pair_counts[i - span : i] > 0
+        right_scores = scores[i + 1 : i + 1 + span]
+        right_valid = pair_counts[i + 1 : i + 1 + span] > 0
+        left = left_scores[left_valid]
+        right = right_scores[right_valid]
         if not len(left) or not len(right):
             continue
         prominence = float(scores[i] - max(left.min(), right.min()))
@@ -265,13 +402,28 @@ def blend_period(blend: Blend) -> BlendPeriod | None:
         # material assembled at one rate and resampled to another carries its
         # own short cadence, and its harmonics land right in this range.
         divisors = (d for d in range(_BLEND_LAG_MIN, int(lag)) if lag % d == 0)
-        if any(scores[d - _BLEND_LAG_MIN] >= BLEND_HARMONIC * scores[i] for d in divisors):
+        if any(
+            pair_counts[d - _BLEND_LAG_MIN] >= BLEND_PERIOD_MIN_PAIRS
+            and scores[d - _BLEND_LAG_MIN] >= BLEND_HARMONIC * scores[i]
+            for d in divisors
+        ):
             continue
         found = BlendPeriod(
             period=int(lag), strength=float(scores[i]), ripple=ripple, prominence=prominence
         )
         best_prominence = prominence
     return found
+
+
+def blend_period(blend: Blend, cuts: np.ndarray | None = None) -> BlendPeriod | None:
+    """Find a repeating cycle in the blend residual, or None if there is none.
+
+    A cycle shows up as a peak standing clear of the trend around it. Its
+    height on its own says nothing: ordinary footage correlates with itself
+    strongly at short lags and the correlation then decays, so a test on height
+    alone reports whatever the shortest lag searched happens to be.
+    """
+    return blend_period_from_runs(valid_residual_runs(blend, cuts=cuts))
 
 
 @dataclass
@@ -355,7 +507,10 @@ def window_metrics(frames: np.ndarray) -> dict:
     top, bottom = active_rows(frames)
     active = frames[:, top:bottom]
     match = field_match(active)
-    blended = blend_solve(active)
+    dup = frame_diff(active)
+    cuts = detect_scene_cuts(active, mad=dup)
+    blended = blend_solve(active, cuts=cuts)
+    runs = valid_residual_runs(blended, cuts=cuts)
     if len(match.best_kind) >= 2:
         matched_dup = frame_diff(matched_sequence(active, match))
     else:
@@ -365,11 +520,13 @@ def window_metrics(frames: np.ndarray) -> dict:
         "total_blocks": total_blocks(active.shape[1], active.shape[2]),
         "comb": comb(active),
         "match": match,
-        "dup": frame_diff(active),
+        "dup": dup,
         # Telecine duplicates only become identical once the fields have been
         # re-paired, so the duplicate `decimate` drops is invisible in raw dup.
         "matched_dup": matched_dup,
+        "scene_cuts": cuts,
         "blend": blended,
-        "blend_period": blend_period(blended),
+        "blend_runs": runs,
+        "blend_period": blend_period_from_runs(runs),
         "idet": idet_score(active),
     }

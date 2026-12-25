@@ -11,10 +11,16 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 import numpy as np
 
-from .metrics import BlendPeriod, window_metrics
+from .metrics import (
+    BlendPeriod,
+    blend_period_from_runs,
+    lag_autocorrelation,
+    window_metrics,
+)
 from .probe import Probe
 from .sampler import Window
 
@@ -85,6 +91,11 @@ class WindowVerdict:
     cadence: Cadence | None = None
     blend_period: BlendPeriod | None = None
     evidence: dict = field(default_factory=dict)
+    # Scene cuts as (frame_offset_in_window, mad_strength); offset 0 is a seam
+    # cut between the previous window's last frame and this window's first.
+    scene_cuts: list[tuple[int, float]] = field(default_factory=list)
+    blend_runs: list[np.ndarray] = field(default_factory=list)
+    median_mad: float = 0.0
 
     def as_dict(self) -> dict:
         out = {
@@ -98,6 +109,24 @@ class WindowVerdict:
         }
         out.update(self.evidence)
         return out
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    label: str
+    windows: int
+    boundary_precision: str = "window"
+
+    def as_dict(self) -> dict:
+        return {
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "label": self.label,
+            "windows": self.windows,
+            "boundary_precision": self.boundary_precision,
+        }
 
 
 @dataclass
@@ -115,6 +144,8 @@ class FileVerdict:
     container_label: str
     container_agreement: str
     frame_blend: FrameBlend | None = None
+    segments: list[Segment] = field(default_factory=list)
+    boundary_precision: str | None = None
 
 
 def _find_cadence(duplicates: np.ndarray, period: int) -> tuple[int, float, float] | None:
@@ -153,12 +184,16 @@ def classify_window(window: Window, probe_info: Probe) -> WindowVerdict:
     matched_dup = m["matched_dup"]
     blend = m["blend"]
     idet = m["idet"]
+    cuts_mask = m["scene_cuts"]
+    scene_cuts = [(int(i) + 1, float(dup[i])) for i in np.flatnonzero(cuts_mask)]
+    blend_runs = m["blend_runs"]
 
     clean = float((best <= COMB_CLEAN).mean())
     dirty = float((comb >= COMB_DIRTY).mean())
     c_share = match_string.count("c") / len(match_string) if match_string else 0.0
     blend_rate = float(blend.blended.mean()) if blend.blended.size else 0.0
     motion = float(np.percentile(dup, 90)) if dup.size else 0.0
+    median_mad = float(np.median(dup)) if dup.size else 0.0
 
     evidence = {
         "comb_mean": round(float(comb.mean()), 4),
@@ -169,6 +204,7 @@ def classify_window(window: Window, probe_info: Probe) -> WindowVerdict:
         "match_c_share": round(c_share, 3),
         "blend_rate": round(blend_rate, 3),
         "blend_period": None if m["blend_period"] is None else m["blend_period"].period,
+        "scene_cuts": [offset for offset, _ in scene_cuts],
         "motion": round(motion, 3),
         "idet": idet.verdict,
         "match_string": match_string[:60],
@@ -178,8 +214,16 @@ def classify_window(window: Window, probe_info: Probe) -> WindowVerdict:
 
     def verdict(label, reason, field_order=None, cadence=None):
         return WindowVerdict(
-            **base, label=label, reason=reason, field_order=field_order,
-            cadence=cadence, blend_period=m["blend_period"], evidence=evidence,
+            **base,
+            label=label,
+            reason=reason,
+            field_order=field_order,
+            cadence=cadence,
+            blend_period=m["blend_period"],
+            evidence=evidence,
+            scene_cuts=scene_cuts,
+            blend_runs=blend_runs if label == PROGRESSIVE else [],
+            median_mad=median_mad,
         )
 
     if motion < MOTION_MIN:
@@ -383,52 +427,184 @@ def _frame_blend(
     """A blend cycle only counts when most of the progressive windows see one.
 
     Restricted to a progressive verdict: a file already called field_blended or
-    interlaced ripples for reasons this test cannot tell apart.
+    interlaced ripples for reasons this test cannot tell apart. When scene cuts
+    split individual windows below the 45-pair threshold, pool within-shot runs
+    across progressive windows and require majority-window support at that lag.
     """
     if label != PROGRESSIVE:
         return None
     windows = [v for v in verdicts if v.label == PROGRESSIVE]
-    found = [v.blend_period for v in windows if v.blend_period is not None]
-    if not windows or len(found) * 2 <= len(windows):
+    if not windows:
         return None
-    period = Counter(b.period for b in found).most_common(1)[0][0]
+    found = [v.blend_period for v in windows if v.blend_period is not None]
+    if len(found) * 2 > len(windows):
+        period = Counter(b.period for b in found).most_common(1)[0][0]
+        return FrameBlend(
+            period=period,
+            # The conversions this band catches move between neighbouring rates, so
+            # the cycle covers one fewer source frame than output frames.
+            source_fps=probe_info.fps * (period - 1) / period,
+            strength=max(b.strength for b in found if b.period == period),
+        )
+
+    if not any(v.scene_cuts for v in windows):
+        return None
+    pooled_runs = [run for v in windows for run in v.blend_runs]
+    pooled = blend_period_from_runs(pooled_runs)
+    if pooled is None:
+        return None
+    # Guard against one anomalous window hijacking the pooled autocorrelation.
+    supported = 0
+    eligible = 0
+    for v in windows:
+        score, pairs = lag_autocorrelation(v.blend_runs, pooled.period)
+        if pairs > 0:
+            eligible += 1
+            if score >= 0.25:
+                supported += 1
+    if eligible == 0 or supported * 2 <= eligible:
+        return None
     return FrameBlend(
-        period=period,
-        # The conversions this band catches move between neighbouring rates, so
-        # the cycle covers one fewer source frame than output frames.
-        source_fps=probe_info.fps * (period - 1) / period,
-        strength=max(b.strength for b in found if b.period == period),
+        period=pooled.period,
+        source_fps=probe_info.fps * (pooled.period - 1) / pooled.period,
+        strength=pooled.strength,
     )
 
 
-@dataclass
-class Segment:
-    start: float
-    end: float
-    label: str
-    windows: int
-
-    def as_dict(self) -> dict:
-        return {
-            "start": round(self.start, 3),
-            "end": round(self.end, 3),
-            "label": self.label,
-            "windows": self.windows,
-        }
+def _window_cuts(win: WindowVerdict, fps: float) -> list[tuple[float, float]]:
+    return [(win.start + offset / fps, strength) for offset, strength in win.scene_cuts]
 
 
-def segments(verdict: FileVerdict, window_seconds: float, duration: float) -> list[Segment]:
-    """Runs of consecutive same-label windows, as time spans.
+def _pick_cut(
+    candidates: list[tuple[float, float]],
+    low: float,
+    high: float,
+    nominal: float,
+) -> float | None:
+    valid = [(t, s) for t, s in candidates if low < t < high]
+    if not valid:
+        return None
+    # Prefer the strongest cut; break ties by proximity to the window boundary.
+    return max(valid, key=lambda item: (item[1], -abs(item[0] - nominal)))[0]
 
-    Only meaningful when the windows abut, which is what --full arranges. The
-    boundaries are therefore accurate to one window, not to the frame.
+
+def segments_precision(runs: list[Segment]) -> str | None:
+    """Overall boundary precision for a segmented scan, or None if unsegmented."""
+    if not runs:
+        return None
+    return "scene-cut" if all(s.boundary_precision == "scene-cut" for s in runs) else "window"
+
+
+def segments(
+    verdict: FileVerdict,
+    window_seconds: float,
+    duration: float,
+    fps: float | None = None,
+) -> list[Segment]:
+    """Runs of consecutive same-label windows, snapped to boundary scene cuts when present.
+
+    Only meaningful when the windows abut, which is what --full arranges.
     """
-    out: list[Segment] = []
-    for win in verdict.windows:
+    windows = verdict.windows
+    if not windows:
+        return []
+
+    rate = fps
+    if rate is None or rate <= 0:
+        for prev, cur in pairwise(windows):
+            dt = cur.start - prev.start
+            df = cur.start_frame - prev.start_frame
+            if dt > 0 and df > 0:
+                rate = df / dt
+                break
+        if rate is None or rate <= 0:
+            rate = 1.0
+
+    # Build raw runs along with their [first_win, last_win] indices.
+    runs: list[list] = []
+    for idx, win in enumerate(windows):
         end = min(duration, win.start + window_seconds)
-        if out and out[-1].label == win.label:
-            out[-1].end = end
-            out[-1].windows += 1
+        if runs and runs[-1][0].label == win.label:
+            runs[-1][0].end = end
+            runs[-1][0].windows += 1
+            runs[-1][2] = idx
         else:
-            out.append(Segment(start=win.start, end=end, label=win.label, windows=1))
+            runs.append([Segment(start=win.start, end=end, label=win.label, windows=1), idx, idx])
+
+    if len(runs) <= 1:
+        return [r[0] for r in runs]
+
+    # Collapse a 1-window undetermined bridge that straddles a detected scene cut
+    # between two different decisive labels (the cut itself mixes both regimes).
+    merged: list[list] = []
+    snapped_before: dict[int, bool] = {}
+    i = 0
+    while i < len(runs):
+        seg, first_i, _ = runs[i]
+        if (
+            seg.label == UNDETERMINED
+            and seg.windows == 1
+            and merged
+            and i + 1 < len(runs)
+            and merged[-1][0].label != UNDETERMINED
+            and runs[i + 1][0].label != UNDETERMINED
+            and merged[-1][0].label != runs[i + 1][0].label
+        ):
+            bridge_win = windows[first_i]
+            next_win = windows[runs[i + 1][1]]
+            candidates = _window_cuts(bridge_win, rate) + [
+                (next_win.start, s) for offset, s in next_win.scene_cuts if offset == 0
+            ]
+            cut_t = _pick_cut(
+                candidates,
+                merged[-1][0].start,
+                runs[i + 1][0].end,
+                bridge_win.start + window_seconds / 2.0,
+            )
+            if cut_t is not None:
+                merged[-1][0].end = cut_t
+                runs[i + 1][0].start = cut_t
+                snapped_before[len(merged)] = True
+                i += 1
+                continue
+        merged.append(runs[i])
+        i += 1
+
+    # Snap remaining adjacent transitions to the strongest scene cut in either boundary window.
+    transitions: list[str] = []
+    for idx in range(len(merged) - 1):
+        if snapped_before.get(idx + 1):
+            transitions.append("scene-cut")
+            continue
+        left_seg, _, left_last = merged[idx]
+        right_seg, right_first, _ = merged[idx + 1]
+        # Offset 0 on left_last is the seam before left_last, not near this boundary.
+        left_cuts = [
+            (windows[left_last].start + offset / rate, strength)
+            for offset, strength in windows[left_last].scene_cuts
+            if offset > 0
+        ]
+        candidates = left_cuts + _window_cuts(windows[right_first], rate)
+        cut_t = _pick_cut(candidates, left_seg.start, right_seg.end, right_seg.start)
+        if cut_t is not None:
+            left_seg.end = cut_t
+            right_seg.start = cut_t
+            transitions.append("scene-cut")
+        else:
+            transitions.append("window")
+
+    out = [entry[0] for entry in merged]
+    # plan(full=True) rounds window count to avoid a runt tail window; extend the
+    # final segment to duration so cut lists and VapourSynth splices keep the tail.
+    if out and 0 < duration - out[-1].end < window_seconds:
+        out[-1].end = duration
+    for idx, seg in enumerate(out):
+        adjacent = []
+        if idx > 0:
+            adjacent.append(transitions[idx - 1])
+        if idx < len(transitions):
+            adjacent.append(transitions[idx])
+        seg.boundary_precision = (
+            "scene-cut" if adjacent and all(p == "scene-cut" for p in adjacent) else "window"
+        )
     return out

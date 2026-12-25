@@ -87,7 +87,14 @@ FLAGGED_SOURCE = "progressive.mkv"
 MIXED = "mixed.mkv"
 MIXED_PARTS = ("telecine.mkv", "interlaced.mkv")
 
-NAMES = tuple(GENERATED) + (FLAGGED, MIXED)
+# Cut-up 24p progressive montage (35-frame shots) and the same montage blended
+# 24 -> 25 fps, used to verify scene-cut-aware blend-cycle detection.
+MONTAGE = "montage.mkv"
+MONTAGE_BLEND = "montage_blend2425.mkv"
+MONTAGE_SHOT_FRAMES = 35
+MONTAGE_SHOTS = 16
+
+NAMES = tuple(GENERATED) + (FLAGGED, MIXED, MONTAGE, MONTAGE_BLEND)
 
 
 def _run(argv: list[str]) -> None:
@@ -133,6 +140,51 @@ def _splice(path: Path, parts: list[Path]) -> None:
         listing.unlink(missing_ok=True)
 
 
+def _montage(path: Path) -> None:
+    """Build a 24p progressive montage with hard cuts every MONTAGE_SHOT_FRAMES."""
+    shot_dur = MONTAGE_SHOT_FRAMES / 24.0
+    # Four distinct brightness/polarity/scroll looks so every 35-frame boundary
+    # is a genuine scene cut rather than a slight offset of the same histogram.
+    variants = [
+        f"scroll=horizontal=0.008:vertical=0.004,scale={WIDTH}:{HEIGHT}:flags=bicubic,gblur=sigma=0.8",
+        (
+            f"hflip,eq=brightness=-0.30:contrast=0.85,scroll=horizontal=-0.010:vertical=0.005,"
+            f"scale={WIDTH}:{HEIGHT}:flags=bicubic,gblur=sigma=0.8"
+        ),
+        (
+            f"vflip,eq=brightness=0.28:contrast=0.80,scroll=horizontal=0.012:vertical=-0.004,"
+            f"scale={WIDTH}:{HEIGHT}:flags=bicubic,gblur=sigma=0.8"
+        ),
+        (
+            f"negate,scroll=horizontal=-0.007:vertical=-0.006,"
+            f"scale={WIDTH}:{HEIGHT}:flags=bicubic,gblur=sigma=0.8"
+        ),
+    ]
+    filter_parts = []
+    inputs = []
+    for i in range(MONTAGE_SHOTS):
+        look = variants[i % len(variants)]
+        # Offset each shot in time so repeated looks do not start on identical frames.
+        src = (
+            f"testsrc2=size={WIDTH * 2}x{HEIGHT * 2}:duration={shot_dur + 0.1:.4f}:rate=24,"
+            f"trim=end_frame={MONTAGE_SHOT_FRAMES},setpts=PTS-STARTPTS,{look}[v{i}]"
+        )
+        filter_parts.append(src)
+        inputs.append(f"[v{i}]")
+    graph = ";".join(filter_parts) + f";{''.join(inputs)}concat=n={MONTAGE_SHOTS}:v=1:a=0[out]"
+    _run([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-filter_complex", graph, "-map", "[out]", *_LOSSLESS, str(path),
+    ])
+
+
+def _blend_rate(path: Path, source: Path, fps: int = 25) -> None:
+    _run([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source), "-vf", f"framerate={fps}", *_LOSSLESS, str(path),
+    ])
+
+
 def _stale(path: Path, rebuild: bool) -> bool:
     return rebuild or not (path.exists() and path.stat().st_size > 0)
 
@@ -156,6 +208,16 @@ def build(dest: Path = FIXTURE_DIR, rebuild: bool = False) -> dict[str, Path]:
     if _stale(mixed, rebuild):
         _splice(mixed, [made[name] for name in MIXED_PARTS])
     made[MIXED] = mixed
+
+    montage = dest / MONTAGE
+    if _stale(montage, rebuild):
+        _montage(montage)
+    made[MONTAGE] = montage
+
+    montage_blend = dest / MONTAGE_BLEND
+    if _stale(montage_blend, rebuild):
+        _blend_rate(montage_blend, montage, fps=25)
+    made[MONTAGE_BLEND] = montage_blend
     return made
 
 

@@ -14,11 +14,11 @@
       <img alt="INSTALL / PYPI" src=".github/assets/btn-1-light.svg" height="34" />
     </picture>
   </a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/scanverdict/releases/tag/v1.1.1">
+  <a href="https://github.com/Booyaka101/scanverdict/releases/tag/v1.2.0">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
-      <img alt="RELEASE v1.1.1" src=".github/assets/btn-2-light.svg" height="34" />
+      <img alt="RELEASE v1.2.0" src=".github/assets/btn-2-light.svg" height="34" />
     </picture>
   </a>&nbsp;&nbsp;
   <a href="#quick-start">
@@ -120,7 +120,7 @@ Every sampled frame is decoded to 8-bit grayscale through an `ffmpeg` pipe with 
 | `telecine_3_2` | 24p film spread over 29.97 fps video | `fieldmatch,decimate`, back to 23.976 |
 | `pulldown_2_2` | every frame repeated once | `fieldmatch,decimate=cycle=2`, half rate |
 | `field_blended` | fields averaged together by a bad converter | no ffmpeg chain works, so you get an `srestore` snippet and an honest explanation |
-| `mixed` | different parts of the file are different things | the chain each part needs, and with `--full` a timed cut list |
+| `mixed` | different parts of the file are different things | hybrid NTSC 2-pass `tivtc` VFR + `ffmpeg` fallback, and with `--full` scene-snapped segments, cut list, and a VapourSynth `Splice` script |
 | `undetermined` | not enough motion to measure anything | nothing. It will not guess |
 
 `undetermined` is deliberate. A still frame, a black slate, or a frozen capture carries no evidence either way, and recommending a filter there means a lossy re-encode of content that may have needed none. Short clips trigger it too: the defaults want twelve windows of 120 frames. Over 156 real files, `undetermined` came back on 76% of the ones that yielded a single window and 53% of those that yielded two or three.
@@ -204,9 +204,9 @@ note: send_field doubles the frame rate to keep the motion you paid for. Use mod
 
 </details>
 
-<details><summary><strong>Mixed files and timed cut lists (--full)</strong></summary>
+<details><summary><strong>Mixed files, hybrid NTSC VFR, and scene-snapped cut lists (--full)</strong></summary>
 
-A file assembled from more than one source gets a per-window table instead of a single chain, with the distinct labels and their chains underneath:
+A file assembled from more than one source gets a per-window table instead of a single chain, with the distinct labels and their chains underneath. When the distinct labels are hybrid NTSC (3:2 telecine mixed with 30p or 30i at ~29.97 fps), `scanverdict` emits a two-pass `vapoursynth-tivtc` VFR workflow and a single-pass `ffmpeg` fallback:
 
 ```text
 verdict: mixed (confidence low)
@@ -219,14 +219,34 @@ per window
   4       20.3  interlaced_tff   100% of frames combed, no field match improves them, field order tff throughout
   ...
 
+hybrid NTSC (3:2 telecine mixed with 30p/30i video): use the two-pass vapoursynth-tivtc VFR workflow below to preserve both rates, or the single-pass ffmpeg fallback when CFR 23.976 output is acceptable.
+
+ffmpeg fallback
+  ffmpeg -i tests/fixtures/mixed.mkv -vf fieldmatch=order=tff,bwdif=mode=send_frame:deint=interlaced,decimate -c:v libx264 out.mkv
+
 segments need different chains:
   interlaced_tff   bwdif=mode=send_field:parity=tff
   telecine_3_2     fieldmatch=order=tff,decimate
 
+vapoursynth
+  # Hybrid NTSC (24p telecine + 30p/30i) two-pass VFR IVTC via vapoursynth-tivtc.
+  # Install plugin: vsrepo install tivtc  (or: pip install vapoursynth-tivtc)
+  ...
+  if PASS == 1:
+      matched = core.tivtc.TFM(clip, order=1, output="matches.txt")
+      out = core.tivtc.TDecimate(matched, mode=4, output="metrics.txt")
+  else:
+      matched = core.tivtc.TFM(clip, order=1, input="matches.txt")
+      out = core.tivtc.TDecimate(
+          matched, mode=5, hybrid=2, input="metrics.txt",
+          tfmIn="matches.txt", mkvOut="timestamps.txt", tcfv1=0,
+      )
+  out.set_output()
+
 note: run it again with --full to turn these windows into timed segments and a cut list
 ```
 
-Sampled windows have gaps between them, so the point where one source ends and the next begins falls somewhere in a gap. `--full` tiles the windows back to back over the whole file instead, turning consecutive same-verdict windows into real spans and a cut list:
+Sampled windows have gaps between them, so the point where one source ends and the next begins falls somewhere in a gap. `--full` tiles the windows back to back over the whole file, snaps adjacent-segment transitions to the strongest nearby scene cut (including single-window `undetermined` bridges that straddle a cut), and emits both a cut list and a runnable VapourSynth `Splice` script:
 
 ```text
 $ scanverdict --full tests/fixtures/mixed.mkv
@@ -234,20 +254,34 @@ $ scanverdict --full tests/fixtures/mixed.mkv
 verdict: mixed (confidence low)
 scanned: 10 windows of 120 frames, 5/10 windows agree
 
-the file is not one thing: its parts need different chains. Cut it on the boundaries listed here and treat each part separately, or do the whole thing in VapourSynth and splice.
+the file is not one thing: its parts need different chains. Cut it on the boundaries listed here and treat each part separately, or run the VapourSynth segment-splice script below.
 
 segments
   start      end       verdict          chain
        0.0      20.0  telecine_3_2     fieldmatch=order=tff,decimate
       20.0      40.0  interlaced_tff   bwdif=mode=send_field:parity=tff
-  (boundaries land on a window edge, so they are good to 4.0s)
+  (boundary precision: scene-cut; transitions snapped to detected scene cuts)
 
 cut there and run each part through its own chain:
   ffmpeg -ss 0.000 -to 20.020 -i tests/fixtures/mixed.mkv -vf fieldmatch=order=tff,decimate -c:v libx264 out01.mkv
   ffmpeg -ss 20.020 -to 40.020 -i tests/fixtures/mixed.mkv -vf bwdif=mode=send_field:parity=tff -c:v libx264 out02.mkv
+
+vapoursynth
+  ...
+  part = clip[0:600]
+  part = core.vivtc.VFM(part, order=1)  # 1 = top field first
+  part = core.vivtc.VDecimate(part)
+  parts.append(part)
+
+  part = clip[600:1199]
+  part = core.bwdif.Bwdif(part, field=3)  # 3 = double rate, starts with the top field
+  parts.append(part)
+
+  out = core.std.Splice(parts, mismatch=True)
+  out.set_output()
 ```
 
-The boundaries are only as precise as one window, which the output spells out. Drop `--frames-per-window` to tighten them and pay for it in windows decoded.
+When a transition has no hard scene cut inside its boundary windows (a dissolve or gradual cadence change), the boundary stays on the window edge and reports `boundary precision: window`.
 
 </details>
 
@@ -285,7 +319,7 @@ $ scanverdict tests/fixtures/telecine.mkv --json | jq -r .verdict
 telecine_3_2
 ```
 
-The object carries the verdict, confidence, container claim and whether it agrees, full probe result, sampling layout, recommendation including both snippets, per-window breakdown, and verification numbers. Several files give an array of those. `frame_blend` is null unless a blend cycle was found. `segments` is empty unless you passed `--full` and the file turned out to have more than one span.
+The object carries the verdict, confidence, container claim and whether it agrees, full probe result, sampling layout, recommendation including both snippets, per-window breakdown (including detected `scene_cuts` frame offsets), verification numbers, `segments`, and `boundary_precision` (`"scene-cut"` or `"window"`, or `null` when unsegmented). Several files give an array of those. `frame_blend` is null unless a blend cycle was found. `segments` is empty unless you passed `--full` and the file turned out to have more than one span.
 
 `--csv` flattens the same information for a spreadsheet, one row per file:
 
@@ -306,9 +340,11 @@ Every frame is decoded to 8-bit gray through an `ffmpeg` pipe, letterbox bars ar
 
 **Duplicate detection.** Mean absolute difference between consecutive frames. A 3:2 cadence has exactly one near-zero entry in every five.
 
-**Blend detection.** A least-squares solve for the alpha that best explains frame `i` as a mix of its neighbours. A residual under 4.0 with alpha between 0.2 and 0.8 means the frame really is an average of two others, which is what a bad standards conversion leaves behind.
+**Scene cuts.** Consecutive-frame MAD against a local rolling median (`mad > max(18.0, 3.5 * local_median_mad)`) combined with 16-bin normalized grayscale histogram L1 shift across 2x2 quadrants (`hist_l1 > 0.35`). Pans and slow fades fail at least one of those two tests, while hard cuts between shots pass both.
 
-**Blend cycles.** The solve above only catches a frame mixed from its immediate neighbours. A 24 to 25 conversion mixes each output frame from a different pair, so most frames fail that test while the residual still rises and falls on a fixed period. Autocorrelating the residual over lags 8 to 40 finds that period: 25 for 24 to 25, 24 for 25 to 24. A peak has to stand 0.45 clear of the trend either side of it, and a peak at a multiple of a shorter strong cycle is dropped as a harmonic. The residual also needs a coefficient of variation of 0.20, correlation must reach 0.35, and most progressive windows must agree on the same period before anything is reported.
+**Blend detection.** A least-squares solve for the alpha that best explains frame `i` as a mix of its neighbours. Triples that straddle a detected scene cut are marked invalid. A residual under 4.0 with alpha between 0.2 and 0.8 means the frame really is an average of two others, which is what a bad standards conversion leaves behind.
+
+**Blend cycles.** The solve above only catches a frame mixed from its immediate neighbours. A 24 to 25 conversion mixes each output frame from a different pair, so most frames fail that test while the residual still rises and falls on a fixed period. Residuals are split at scene cuts into contiguous within-shot runs, each run is centred independently, and overlap-normalised autocorrelation is pooled over same-shot pairs only across lags 8 to 40 (requiring at least 45 valid overlap pairs). A peak has to stand 0.45 clear of the trend either side of it, and a peak at a multiple of a shorter strong cycle is dropped as a harmonic. The within-shot residual also needs a coefficient of variation of 0.20, correlation must reach 0.35, and most progressive windows must support the period before anything is reported.
 
 Each window is classified on its own, then the windows are reconciled. Unanimous windows give high confidence, a split gives `mixed`, and the container flag is always printed next to the pixel verdict with `agrees` or `disagrees` spelled out.
 
@@ -316,7 +352,7 @@ Each window is classified on its own, then the windows are reconciled. Unanimous
 
 <details><summary><strong>Limitations</strong></summary>
 
-- **Blend cycle detection works on steady motion and not on cut-up footage.** A blended frame rate conversion is still `progressive` as a scan type, correctly, and the cycle is reported alongside it rather than as a seventh verdict. On synthetic sources with continuous motion every window returns the exact period. On a 175-second master built from short AI-generated progressive clips with frequent cuts (tested untouched and in five retimed/resampled variants), firing windows fired on all six regardless of conversion, with periods wandering between 15 and 27. The file-level consensus rule blocked false positives on all six. Flattening the motion envelope with a median filter made both recall and false positives worse and is not included. Treat the cycle as a hint and confirm with your eyes before committing to an `srestore` rate.
+- **Blend cycle detection needs enough within-shot frames to measure a period.** A blended frame rate conversion is still `progressive` as a scan type, correctly, and the cycle is reported alongside it rather than as a seventh verdict. Since v1.2.0, scene cuts split the residual into contiguous within-shot runs so cut-up 24 to 25 blended footage (down to ~35-frame shots) recovers `period = 25` cleanly while cut-up 24p progressive montages stay `frame_blend: null`. Very rapid jump-cut montages with fewer than 45 valid overlap pairs across shots still return no cycle rather than fabricating one. Treat the cycle as a hint and confirm with your eyes before committing to an `srestore` rate.
 - **Sharp synthetic content raises the combing floor.** A progressive `testsrc2` frame scores about 4.6% of its blocks as combed with no interlacing, purely from single-pixel vertical detail. Crisp animation, scrolling text, and pixel art can narrow the margin the classifier works with.
 - **Sampling, not a full scan.** Defaults inspect 1440 frames. A cadence break falling completely between two sampled windows will be missed. Raise `--windows` on a file you suspect is spliced.
 - **Variable frame rate input is flagged, not fixed.** `fieldmatch` and `decimate` both want a constant rate, so `scanverdict` tells you to prefix the chain rather than pretending the problem is not there.
@@ -337,7 +373,7 @@ pip install -e ".[dev]"
 python -m pytest tests -q
 ```
 
-The test suite builds nine real video fixtures with `ffmpeg` on first run and caches them under `tests/fixtures/` (gitignored). Nothing is checked in and nothing is mocked.
+The test suite builds eleven real video fixtures with `ffmpeg` on first run and caches them under `tests/fixtures/` (gitignored). Nothing is checked in and nothing is mocked.
 
 ```bash
 python tests/make_fixtures.py            # build them without running tests

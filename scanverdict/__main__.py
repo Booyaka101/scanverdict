@@ -9,6 +9,8 @@ import os
 import sys
 from dataclasses import dataclass
 
+import numpy as np
+
 from . import __version__
 from .classify import (
     MIXED,
@@ -18,8 +20,10 @@ from .classify import (
     classify_window,
     reconcile,
     segments,
+    segments_precision,
 )
 from .ffmpeg import ScanverdictError, require
+from .metrics import is_scene_cut_pair
 from .probe import Probe, probe
 from .recommend import (
     Recommendation,
@@ -50,13 +54,22 @@ class Report:
 
         One span covering the whole file says no more than the verdict already does.
         """
+        if self.verdict.segments:
+            return self.verdict.segments
         if not self.layout.contiguous:
             return []
-        runs = segments(self.verdict, self.layout.window_seconds, self.info.duration)
+        runs = segments(
+            self.verdict, self.layout.window_seconds, self.info.duration, fps=self.info.fps
+        )
         return runs if len(runs) > 1 else []
+
+    @property
+    def boundary_precision(self) -> str | None:
+        return self.verdict.boundary_precision or segments_precision(self.segments)
 
     def as_dict(self) -> dict:
         v = self.verdict
+        runs = self.segments
         return {
             "scanverdict": __version__,
             "file": self.info.path,
@@ -87,7 +100,8 @@ class Report:
             "recommendation": self.rec.as_dict(),
             "verification": self.checked.as_dict(),
             "windows": [w.as_dict() for w in v.windows],
-            "segments": [s.as_dict() for s in self.segments],
+            "segments": [s.as_dict() for s in runs],
+            "boundary_precision": self.boundary_precision,
             "notes": v.notes,
         }
 
@@ -142,10 +156,33 @@ def analyse(path: str, args: argparse.Namespace) -> Report:
     info = probe(path)
     layout = plan(info, args.windows, args.frames_per_window, full=args.full)
     verdicts = []
+    prev_tail: tuple[np.ndarray, float] | None = None
     for window in sample(info, layout):
-        verdicts.append(classify_window(window, info))
+        wv = classify_window(window, info)
+        if layout.contiguous and len(window.frames):
+            cur_med = wv.median_mad
+            if prev_tail is not None:
+                prev_frame, prev_med = prev_tail
+                crop = wv.evidence.get("crop_rows")
+                if crop:
+                    top, bottom = crop
+                    a, b = prev_frame[top:bottom], window.frames[0][top:bottom]
+                else:
+                    a, b = prev_frame, window.frames[0]
+                is_cut, seam_mad = is_scene_cut_pair(a, b, max(prev_med, cur_med))
+                if is_cut:
+                    wv.scene_cuts.insert(0, (0, seam_mad))
+                    if "scene_cuts" in wv.evidence:
+                        wv.evidence["scene_cuts"] = [0] + list(wv.evidence["scene_cuts"])
+            prev_tail = (window.frames[-1].copy(), cur_med)
+        verdicts.append(wv)
         _progress(len(verdicts), len(layout.starts))
     verdict = reconcile(verdicts, info)
+    if layout.contiguous:
+        runs = segments(verdict, layout.window_seconds, info.duration, fps=info.fps)
+        if len(runs) > 1:
+            verdict.segments = runs
+            verdict.boundary_precision = segments_precision(runs)
     if layout.note:
         verdict.notes.insert(0, layout.note)
     if verdict.label == MIXED and not layout.contiguous:
@@ -200,6 +237,8 @@ def render(report: Report, out) -> None:
     w(f"\n{rec.summary}\n")
     if rec.filters:
         w(f"\n{rec.ffmpeg}\n")
+    elif v.label == MIXED and "-vf" in rec.ffmpeg:
+        w(f"\nffmpeg fallback\n  {rec.ffmpeg}\n")
     if runs:
         w("\nsegments\n")
         for line in _segment_table(report, runs):
@@ -270,10 +309,14 @@ def _segment_table(report: Report, runs: list[Segment]) -> list[str]:
     for seg in runs:
         chain = chain_text(seg.label, report.verdict.field_order)
         rows.append(f"{seg.start:>8.1f}  {seg.end:>8.1f}  {seg.label:<16} {chain}")
-    rows.append(
-        "(boundaries land on a window edge, so they are good to "
-        f"{report.layout.window_seconds:.1f}s)"
-    )
+    precision = report.boundary_precision or "window"
+    if precision == "scene-cut":
+        rows.append("(boundary precision: scene-cut; transitions snapped to detected scene cuts)")
+    else:
+        rows.append(
+            "(boundary precision: window; boundaries land on a window edge, good to "
+            f"{report.layout.window_seconds:.1f}s)"
+        )
     return rows
 
 

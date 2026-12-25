@@ -1,15 +1,15 @@
 # PROGRESS
 
-Version 1.1.1, released 2026-09-21. The brief is delivered. Nothing is stubbed and nothing
-is mocked in the shipped package.
+Version 1.2.0, released 2026-12-25. Nothing is stubbed and nothing is mocked in the
+shipped package.
 
-https://github.com/Booyaka101/scanverdict/releases/tag/v1.1.1
-https://pypi.org/project/scanverdict/1.1.1/
+https://github.com/Booyaka101/scanverdict/releases/tag/v1.2.0
+https://pypi.org/project/scanverdict/1.2.0/
 
 ## State
 
-Complete and verified locally on Windows 11 with Python 3.11.9, numpy 2.4.4, ffmpeg 8.1
-and ruff 0.16.8.
+Complete and verified locally on Windows 11 with Python 3.11.9, numpy 2.4.4, ffmpeg 9.0.2,
+pytest 9.0.3, and ruff 0.16.8.
 
 ```
 D:\Repos\ideas\scanverdict
@@ -17,13 +17,58 @@ D:\Repos\ideas\scanverdict
                      recommend.py verify.py ffmpeg.py __init__.py
   tests/             make_fixtures.py conftest.py test_classify.py test_verify.py
                      test_metrics.py test_probe.py test_cli.py test_recommend.py
-                     test_sampler.py
+                     test_sampler.py test_scenecut_blend.py test_hybrid_recommend.py
   packaging/         exe_entry.py
   .github/workflows/ ci.yml release.yml
   pyproject.toml MANIFEST.in scanverdict.spec LICENSE README.md CHANGELOG.md .gitignore
 ```
 
-## Verified working
+## Verified working (1.2.0)
+
+Everything below was run, not assumed.
+
+- `ruff check .` clean with `E,F,W,I,B,UP,C4,RUF` selected.
+- `python -m pytest tests -q` builds eleven real ffmpeg fixtures (`montage.mkv` and
+  `montage_blend2425.mkv` added alongside the nine existing fixtures) and passes:
+  `148 passed in 386.91s (0:06:26)` (all 122 existing tests plus 26 new scene-cut, blend,
+  hybrid NTSC, and `--full` boundary-snapping tests).
+- `detect_scene_cuts()` catches hard cuts (including spatial flips with matching global luma
+  histograms via 2x2 quadrant 16-bin L1 shifts) and ignores fast pans, sudden pan starts, and
+  slow fades. Zero-cut fixtures (`progressive.mkv`, `telecine.mkv`, `interlaced.mkv`,
+  `blend2425.mkv`) report zero scene cuts and keep identical verdicts to v1.1.1.
+- Cut-aware `blend_solve()` and within-shot pooled `blend_period()` with `>= 45` valid overlap
+  pairs:
+  - `montage.mkv` (35-frame cuts, 24p progressive) -> `progressive (high)`, `frame_blend: null`.
+  - `montage_blend2425.mkv` (same 35-frame montage blended 24->25 fps) -> `progressive (high)`,
+    `frame_blend.period = 25`, `source_fps = 24.0`, emits `haf.srestore(clip, frate=24.000)`.
+  - Rapid jump-cut montages (< 45 overlap pairs) and 1/2/3-frame strobe cuts return `None`
+    without dividing by zero.
+- Scene-snapped `--full` boundaries on `mixed.mkv`:
+  - Both `--frames-per-window 120` (cut on inter-window seam) and `--frames-per-window 90`
+    (cut inside a straddling `undetermined` window) snap cleanly to `20.020s` (`clip[0:600]`
+    and `clip[600:1199]`) with `boundary_precision: "scene-cut"` in JSON and text.
+  - Final segment extends to probed duration when `plan()` drops a runt tail shorter than one
+    window, so cut lists and VapourSynth trims never clip the last second.
+- Hybrid NTSC & `--full` splice recommendations:
+  - `mixed.mkv` (sampled) emits a valid (`ast.parse`-verified) two-pass `vapoursynth-tivtc`
+    VFR script (`TFM` + `TDecimate(mode=4)` pass 1 -> `TDecimate(mode=5, hybrid=2,
+    mkvOut="timestamps.txt", tcfv1=0)` pass 2 + `mkvmerge --timestamps 0:timestamps.txt`,
+    noting `vsrepo install tivtc`, never nonexistent `vivtc.VDecimate(mode=1)`) plus the
+    ffmpeg fallback `fieldmatch=order=tff,bwdif=mode=send_frame:deint=interlaced,decimate`.
+  - Executed the emitted ffmpeg fallback live against `tests/fixtures/mixed.mkv` (`-ss 18.0
+    -t 4.0`, across the 20.02s seam) -> exited 0.
+  - `mixed.mkv --full` emits a valid (`ast.parse`-verified) per-segment VapourSynth script
+    trimming `clip[start_f:end_f]` and splicing via `core.std.Splice(parts, mismatch=True)`
+    with VFR vs CFR notes.
+  - `UNDETERMINED` still emits `# No snippet`.
+- Clean packaging: `python -m build --no-isolation` produces `dist/scanverdict-1.2.0.tar.gz`
+  and `dist/scanverdict-1.2.0-py3-none-any.whl`; installing the wheel into a fresh throwaway
+  venv runs `scanverdict --version` (`scanverdict 1.2.0`) and exits 1 cleanly on a missing
+  file (`scanverdict: nope.mkv: no such file`).
+- House-rules checks: `difflib` clone check across all functions in `scanverdict/` found zero
+  pairs >= 45% similarity; zero em dashes in modified code or docs.
+
+## Verified working (1.1.1 baseline)
 
 Everything below was run, not assumed.
 
@@ -203,18 +248,23 @@ ground truth for it either way and it is recorded rather than declared.
 
 ## Next steps, in order
 
-1. Post the release link where the audience is. VideoHelp and doom9 download exes from a
-   release page, not wheels from PyPI, so the exe link is the one that travels. r/ffmpeg
-   and r/DataHoarder are the other two places people argue about whether a rip is
-   interlaced. A substantive reply in a live thread beats a fresh self-promo post.
-2. Get a real VHS capture or a PAL film transfer through the blend cycle detector. A long
-   steady take is the case the feature was built for and the one case still untested.
-3. Tighten segment boundaries below one window.
-4. Make the short-file case say something useful. A file that only yields one or two
-   windows is undetermined most of the time, and the note explaining why is buried under
-   the window table. Either the sampler should overlap windows on short input to get more
-   samples out of the same frames, or the verdict line itself should say the file is too
-   short rather than leaving `undetermined` to carry that meaning.
+1. Re-run the 156-file real-footage survey (and any available real VHS/DVD hybrid captures)
+   against 1.2.0 to confirm cut-aware blend detection and hybrid NTSC recipes on real discs.
+2. Optional follow-ups for v1.3.0:
+   - Per-segment verification pass (`--verify-segments` or verifying each `--full` segment's
+     own chain so `mixed --full` gets real comb-reduction proof per span instead of skipping
+     verify).
+   - Frame-level refinement fallback when a `--full` transition lands on a dissolve or fade
+     with no hard scene cut (`boundary_precision: "window"`), binary-searching the boundary
+     pair at 30-frame granularity.
+   - Emitting ready-to-run `ffmpeg` concat / `mkvmerge` mux commands alongside the per-segment
+     `out01.mkv`, `out02.mkv` cut list (including explicit VFR/CFR audio-sync guidance).
+   - Emitting a standalone `--write-vpy FILE` flag so users can save the generated
+     VapourSynth script directly instead of copy-pasting indented terminal output.
+   - Make the short-file case say something useful up front (overlap windows on short input
+     or surface the short-duration cause on the verdict line).
+3. Post the release link where the audience is (VideoHelp, doom9, r/ffmpeg, r/DataHoarder).
+   The owner owns that wording.
 
 ## Features considered and not built
 
