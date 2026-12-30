@@ -1,75 +1,83 @@
-name: release
+name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Tag to build, or blank to build the current branch
-        required: false
-        default: ""
 
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  attestations: write
 
 jobs:
-  exe:
-    runs-on: windows-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+  build:
+    name: Build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bin: target/release/scanverdict.exe
+            asset: scanverdict.exe
+          - os: ubuntu-latest
+            bin: target/release/scanverdict
+            asset: scanverdict-linux-x86_64
+          - os: macos-latest
+            bin: target/release/scanverdict
+            asset: scanverdict-macos-aarch64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install -e ".[dev]"
-      - run: pyinstaller --clean --noconfirm scanverdict.spec
-
-      - run: choco install ffmpeg -y --no-progress
-
-      # The exe has to work on a machine with no Python and no source tree, so
-      # run it from a directory that has neither.
-      - name: Run the built exe
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check tag matches Cargo.toml version
         shell: bash
         run: |
-          python tests/make_fixtures.py "$RUNNER_TEMP/fixtures"
-          mkdir -p "$RUNNER_TEMP/smoke"
-          cp dist/scanverdict.exe "$RUNNER_TEMP/fixtures/telecine.mkv" "$RUNNER_TEMP/smoke/"
-          cd "$RUNNER_TEMP/smoke"
-          ./scanverdict.exe --version
-          ./scanverdict.exe telecine.mkv | tee out.txt
-          grep -q "verdict: telecine_3_2" out.txt
-          grep -q "verified:" out.txt
-          ./scanverdict.exe missing.mkv && exit 1 || test $? -eq 1
-
-      - name: Checksum
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+            if [ "$tag" != "$version" ]; then
+              echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+          fi
+      - run: cargo build --release --locked
+      - name: Smoke test binary
         shell: bash
-        run: sha256sum dist/scanverdict.exe | tee dist/scanverdict.exe.sha256
-
-      # Ties this exact binary to this workflow run and this commit. `gh
-      # attestation verify` checks it without anyone trusting the build machine.
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin
+          cp "${{ matrix.bin }}" "dist-bin/${{ matrix.asset }}"
+          chmod +x "dist-bin/${{ matrix.asset }}" || true
+          "./dist-bin/${{ matrix.asset }}" --version
+          "./dist-bin/${{ matrix.asset }}" missing.mkv && exit 1 || test $? -eq 1
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/scanverdict.exe
-
+          subject-path: dist-bin/${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
-          name: scanverdict-exe
-          path: |
-            dist/scanverdict.exe
-            dist/scanverdict.exe.sha256
+          name: ${{ matrix.asset }}
+          path: dist-bin/${{ matrix.asset }}
 
-      - name: Attach to the release
-        if: startsWith(inputs.ref || github.ref_name, 'v')
+  publish:
+    name: Attach binaries to the GitHub release
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${{ inputs.ref || github.ref_name }}"
-          gh release upload "$tag" dist/scanverdict.exe dist/scanverdict.exe.sha256 \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          set -euo pipefail
+          cd release
+          sha256sum scanverdict.exe scanverdict-linux-x86_64 scanverdict-macos-aarch64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

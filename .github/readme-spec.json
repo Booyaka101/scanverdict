@@ -2,20 +2,20 @@
   "title": "scanverdict",
   "repo_slug": "scanverdict",
   "category": "VIDEO / RESTORATION",
-  "meta_right": "v1.2.0 · PYTHON 3.11+ · MIT",
+  "meta_right": "RUST 1.85+ · ZERO RUNTIME DEPS · MIT",
   "tagline": "Detect true video scan type and cadence from decoded pixels, then prove the filter chain works.",
   "schematic": "media",
   "status": "ok",
   "metrics": [
     ["VERDICTS", "6 scan types + mixed"],
-    ["DEPENDENCIES", "numpy + ffmpeg"],
+    ["RUNTIME", "Rust binary + ffmpeg"],
     ["DEFAULT SCAN", "12 x 120 frames"],
-    ["PYTHON", "3.11+ / Win exe"]
+    ["PLATFORMS", "Win / Linux / macOS"]
   ],
   "buttons": [
-    {"label": "INSTALL / PYPI", "primary": true},
-    {"label": "RELEASE v1.2.0", "primary": false},
-    {"label": "QUICK START", "primary": false}
+    {"label": "RELEASES / BINARIES", "primary": true},
+    {"label": "QUICK START", "primary": false},
+    {"label": "THE VERDICTS", "primary": false}
   ],
   "pipeline": [
     {
@@ -82,7 +82,6 @@
     ]
   },
   "telemetry": {
-    "github_release": true,
-    "pypi": "scanverdict"
+    "github_release": true
   }
 }

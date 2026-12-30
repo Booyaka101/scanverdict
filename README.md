@@ -7,18 +7,18 @@
 </picture>
 
 <p align="center">
-  <a href="https://pypi.org/project/scanverdict/">
+  <a href="https://github.com/Booyaka101/scanverdict/releases/latest">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" />
-      <img alt="INSTALL / PYPI" src=".github/assets/btn-1-light.svg" height="34" />
+      <img alt="RELEASES / BINARIES" src=".github/assets/btn-1-light.svg" height="34" />
     </picture>
   </a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/scanverdict/releases/tag/v1.2.0">
+  <a href="https://github.com/Booyaka101/scanverdict/releases">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
-      <img alt="RELEASE v1.2.0" src=".github/assets/btn-2-light.svg" height="34" />
+      <img alt="RELEASES" src=".github/assets/btn-2-light.svg" height="34" />
     </picture>
   </a>&nbsp;&nbsp;
   <a href="#quick-start">
@@ -33,8 +33,7 @@
 <p align="center">
   <a href="https://github.com/Booyaka101/scanverdict/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/scanverdict/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=181816&amp;color=1f6f4a" /></a>
   <a href="https://github.com/Booyaka101/scanverdict/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/scanverdict?style=flat-square&amp;label=RELEASE&amp;labelColor=181816&amp;color=c24d2c" /></a>
-  <a href="https://pypi.org/project/scanverdict/"><img alt="PyPI" src="https://img.shields.io/pypi/v/scanverdict?style=flat-square&amp;label=PYPI&amp;labelColor=181816&amp;color=c24d2c" /></a>
-  <a href="https://pypi.org/project/scanverdict/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/scanverdict?style=flat-square&amp;label=PYTHON&amp;labelColor=181816&amp;color=5c5a54" /></a>
+  <a href="Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/RUST-1.85%2B-5c5a54?style=flat-square&amp;labelColor=181816" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Booyaka101/scanverdict?style=flat-square&amp;label=LICENSE&amp;labelColor=181816&amp;color=5c5a54" /></a>
 </p>
 
@@ -58,13 +57,13 @@ Container flags lie. A DVD rip whose header says `progressive` is usually 3:2 te
 
 ## Quick Start
 
-Install via pipx (or `pip install scanverdict` into a virtualenv). Python 3.11 or newer, and `numpy` is the only Python dependency:
+Download a prebuilt single binary for Windows (`scanverdict.exe`), Linux (`scanverdict-linux-x86_64`), or macOS (`scanverdict-macos-aarch64`) along with `SHA256SUMS.txt` from the [releases page](https://github.com/Booyaka101/scanverdict/releases), or build from source with Rust 1.85+:
 
 ```bash
-pipx install scanverdict
+cargo install --git https://github.com/Booyaka101/scanverdict
 ```
 
-**You need `ffmpeg` and `ffprobe` on `PATH`.** All decoding happens through them. Windows builds are at [gyan.dev](https://www.gyan.dev/ffmpeg/builds/); on macOS `brew install ffmpeg`, on Debian and Ubuntu `apt install ffmpeg`. If they are missing, `scanverdict` says so and exits instead of throwing a traceback.
+**You need `ffmpeg` and `ffprobe` on `PATH`.** All decoding happens through them. Windows builds are at [gyan.dev](https://www.gyan.dev/ffmpeg/builds/); on macOS `brew install ffmpeg`, on Debian and Ubuntu `apt install ffmpeg`. If they are missing, `scanverdict` says so and exits cleanly.
 
 Point it at a file:
 
@@ -72,13 +71,15 @@ Point it at a file:
 scanverdict dvd_rip.mkv
 ```
 
-On Windows without Python, grab `scanverdict.exe` from the [releases page](https://github.com/Booyaka101/scanverdict/releases). One file, no installer. Every exe from v1.1.1 on is built by GitHub Actions and carries a build attestation you can verify with [gh](https://cli.github.com/):
+Every release binary is built by GitHub Actions and carries a build provenance attestation you can verify with [gh](https://cli.github.com/) as well as a SHA-256 entry in `SHA256SUMS.txt`:
 
 ```bash
 gh attestation verify scanverdict.exe --repo Booyaka101/scanverdict
 ```
 
-The exe is not code signed, so Windows SmartScreen shows a blue "Windows protected your PC" box on first run. Click **More info** and then **Run anyway**. Checking the attestation proves the binary came from the workflow run and commit, which is stronger than a checksum pasted in by hand.
+The Windows binary is not code signed, so Windows SmartScreen shows a blue "Windows protected your PC" box on first run. Click **More info** and then **Run anyway**. Checking the attestation proves the binary came from the workflow run and commit.
+
+> **PyPI note:** The legacy Python package on PyPI (`scanverdict`) is frozen at `1.2.0` (the final Python release). All subsequent development and releases ship as native Rust binaries on GitHub Releases and from source via Cargo.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
@@ -369,22 +370,16 @@ Each window is classified on its own, then the windows are reconciled. Unanimous
 ```bash
 git clone https://github.com/Booyaka101/scanverdict
 cd scanverdict
-pip install -e ".[dev]"
-python -m pytest tests -q
+cargo test --locked
 ```
 
-The test suite builds eleven real video fixtures with `ffmpeg` on first run and caches them under `tests/fixtures/` (gitignored). Nothing is checked in and nothing is mocked.
+The integration suite (`tests/integration.rs`) builds eleven real video fixtures with `ffmpeg` on first run and caches them under `tests/fixtures/` (gitignored). Nothing is checked in and nothing is mocked.
 
-```bash
-python tests/make_fixtures.py            # build them without running tests
-python tests/make_fixtures.py --rebuild
-```
+- `cargo fmt --check` for formatting.
+- `cargo clippy --all-targets -- -D warnings` for lint.
+- `cargo build --release --locked` builds the single-file native binary (deliberately does not bundle `ffmpeg`).
 
-- `ruff check .` for lint.
-- `python -m build` for the wheel and sdist.
-- `pyinstaller scanverdict.spec` builds the single-file exe (deliberately does not bundle `ffmpeg`).
-
-If you fork this and want people to use it, attach the PyInstaller exe to a GitHub release before doing anything else. The VideoHelp and doom9 audience grabs exes from release links, while the PyPI package serves people who script it.
+Release builds run on GitHub Actions across `windows-latest`, `ubuntu-latest`, and `macos-latest`, publishing `scanverdict.exe`, `scanverdict-linux-x86_64`, `scanverdict-macos-aarch64`, `SHA256SUMS.txt`, and build provenance attestations.
 
 </details>
 
