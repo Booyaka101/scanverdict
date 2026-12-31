@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.0.0 - 2026-12-31
+
+### Changed
+
+- Ported `scanverdict` from Python (`numpy` + PyInstaller) to a pure Rust binary crate
+  (edition 2021, MSRV 1.85, MIT) with zero Python or numerical-library dependencies;
+  `ffmpeg` and `ffprobe` on `PATH` remain the only external runtime requirements.
+- Replaced the Windows-only PyInstaller executable (~21 MB) with cross-platform native
+  release binaries (`scanverdict.exe`, `scanverdict-linux-x86_64`, `scanverdict-macos-aarch64`)
+  at ~1.16 MB, published with `SHA256SUMS.txt` and GitHub build provenance attestations.
+- Replaced the Python test suite with native Rust unit and integration tests (`tests/unit.rs`,
+  `tests/integration.rs`) that build all 11 real `ffmpeg` fixtures without Python, verified
+  across `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+- Froze the legacy PyPI package (`scanverdict`) at `1.2.0` (the final Python release).
+
+### Fixed
+
+- Reused `field_match` `c`-match combing counts for interior frames inside `window_metrics`
+  and shared a scratch column buffer to eliminate per-frame allocations.
+- Hardened rational frame-rate parsing, `format_g` scientific notation formatting, `Frames`
+  row-crop bounds clamping, non-finite timeout handling, negative frame-rate rejection, and
+  empty-window verification guards.
+
 ## 1.2.0 - 2026-12-25
 
 ### Added

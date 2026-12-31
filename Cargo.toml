@@ -1,6 +1,6 @@
 [package]
 name = "scanverdict"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Tell what scan type and cadence a video file really has, then prove the fix works"
