@@ -15,12 +15,16 @@ impl Ratio {
         if num == 0 {
             return Self { num: 0, den: 1 };
         }
-        let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
-        let g = gcd(n.unsigned_abs(), d.unsigned_abs()) as i64;
-        Self {
-            num: n / g,
-            den: d / g,
+        let mut n = num as i128;
+        let mut d = den as i128;
+        if d < 0 {
+            n = -n;
+            d = -d;
         }
+        let g = gcd(n.unsigned_abs(), d.unsigned_abs()) as i128;
+        let rn = (n / g).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let rd = (d / g).clamp(1, i64::MAX as i128) as i64;
+        Self { num: rn, den: rd }
     }
 
     pub const fn zero() -> Self {
@@ -60,11 +64,20 @@ impl Ratio {
             return Self::from_int(n);
         }
         if let Some((whole, frac)) = raw.split_once('.') {
-            if let (Ok(w), Ok(f)) = (whole.parse::<i64>(), frac.parse::<i64>()) {
-                if let Some(scale) = 10_i64.checked_pow(frac.len() as u32) {
-                    let sign = if raw.starts_with('-') { -1 } else { 1 };
-                    let combined = w.abs() * scale + f;
-                    return Self::new(sign * combined, scale).limit_denominator(1_000_000);
+            if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) {
+                if let (Ok(w), Ok(f)) = (whole.parse::<i64>(), frac.parse::<i64>()) {
+                    if let Some(scale) = 10_i64.checked_pow(frac.len() as u32) {
+                        if let Some(combined) = w
+                            .unsigned_abs()
+                            .checked_mul(scale as u64)
+                            .and_then(|v| v.checked_add(f as u64))
+                            .and_then(|v| i64::try_from(v).ok())
+                        {
+                            let sign: i64 = if raw.starts_with('-') { -1 } else { 1 };
+                            return Self::new(sign.saturating_mul(combined), scale)
+                                .limit_denominator(1_000_000);
+                        }
+                    }
                 }
             }
         }
@@ -80,6 +93,9 @@ impl Ratio {
         }
         let sign = if val < 0.0 { -1 } else { 1 };
         let x = val.abs();
+        if x >= i64::MAX as f64 {
+            return Self::from_int(sign * i64::MAX);
+        }
         let mut p0: i64 = 0;
         let mut q0: i64 = 1;
         let mut p1: i64 = 1;
@@ -90,14 +106,14 @@ impl Ratio {
             let q2 = q0.saturating_add(a.saturating_mul(q1));
             if q2 > max_den {
                 let k = (max_den - q0) / q1.max(1);
-                let bound_p = p0 + k * p1;
-                let bound_q = q0 + k * q1;
+                let bound_p = p0.saturating_add(k.saturating_mul(p1));
+                let bound_q = q0.saturating_add(k.saturating_mul(q1));
                 let err_bound = (x - bound_p as f64 / bound_q as f64).abs();
                 let err_prev = (x - p1 as f64 / q1 as f64).abs();
                 return if err_bound < err_prev {
-                    Self::new(sign * bound_p, bound_q)
+                    Self::new(sign.saturating_mul(bound_p), bound_q)
                 } else {
-                    Self::new(sign * p1, q1)
+                    Self::new(sign.saturating_mul(p1), q1)
                 };
             }
             let p2 = p0.saturating_add(a.saturating_mul(p1));
@@ -126,11 +142,21 @@ impl Mul for Ratio {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self::Output {
-        let g1 = gcd(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i64;
-        let g2 = gcd(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i64;
-        let num = (self.num / g1) * (rhs.num / g2);
-        let den = (self.den / g2) * (rhs.den / g1);
-        Self::new(num, den)
+        let g1 = gcd(
+            self.num.unsigned_abs() as u128,
+            rhs.den.unsigned_abs() as u128,
+        ) as i128;
+        let g2 = gcd(
+            rhs.num.unsigned_abs() as u128,
+            self.den.unsigned_abs() as u128,
+        ) as i128;
+        let num = (self.num as i128 / g1) * (rhs.num as i128 / g2);
+        let den = (self.den as i128 / g2) * (rhs.den as i128 / g1);
+        let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        Self::new(
+            (num / g).clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            (den / g).clamp(1, i64::MAX as i128) as i64,
+        )
     }
 }
 
@@ -144,7 +170,7 @@ impl fmt::Display for Ratio {
     }
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = b;
         b = a % b;
@@ -186,7 +212,7 @@ pub fn format_g(val: f64, prec: usize) -> String {
     }
     let abs = val.abs();
     // Match Python's %g: scientific notation if exp < -4 or exp >= p (after rounding).
-    let sci = format!("{:.*}e", p - 1, abs);
+    let sci = format!("{:.*e}", p - 1, abs);
     let (mantissa, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp_str.parse().unwrap_or(0);
     let sign = if val.is_sign_negative() { "-" } else { "" };

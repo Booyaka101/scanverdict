@@ -62,24 +62,28 @@ pub fn total_blocks(height: usize, width: usize) -> usize {
     rows * cols
 }
 
-fn comb_single_frame<'a>(height: usize, width: usize, row_at: impl Fn(usize) -> &'a [u8]) -> i32 {
+fn comb_single_frame<'a>(
+    height: usize,
+    width: usize,
+    col_counts: &mut [i32],
+    row_at: impl Fn(usize) -> &'a [u8],
+) -> i32 {
     let (rows, cols) = block_grid(height, width);
     if rows == 0 || cols == 0 {
         return 0;
     }
     let limit = COMB_THRESHOLD * COMB_THRESHOLD;
     let mut combed_blocks = 0i32;
-    let mut col_counts = vec![0i32; cols];
 
     for br in 0..rows {
-        col_counts.fill(0);
+        col_counts[..cols].fill(0);
         let y_start = (br * BLOCK_H).max(1);
         let y_end = ((br + 1) * BLOCK_H).min(height - 1);
         for y in y_start..y_end {
             let up = row_at(y - 1);
             let cur = row_at(y);
             let dn = row_at(y + 1);
-            for (bc, count) in col_counts.iter_mut().enumerate() {
+            for (bc, count) in col_counts[..cols].iter_mut().enumerate() {
                 let x0 = bc * BLOCK_W;
                 let mut block_hits = 0i32;
                 for x in x0..x0 + BLOCK_W {
@@ -93,7 +97,7 @@ fn comb_single_frame<'a>(height: usize, width: usize, row_at: impl Fn(usize) -> 
                 *count += block_hits;
             }
         }
-        for &cnt in &col_counts {
+        for &cnt in &col_counts[..cols] {
             if cnt > BLOCK_MIN_COMBED {
                 combed_blocks += 1;
             }
@@ -107,8 +111,13 @@ pub fn comb(frames: &Frames) -> Vec<i32> {
     if frames.count == 0 || rows == 0 || cols == 0 {
         return vec![0; frames.count];
     }
+    let mut col_counts = vec![0i32; cols];
     (0..frames.count)
-        .map(|f| comb_single_frame(frames.height, frames.width, |y| frames.row(f, y)))
+        .map(|f| {
+            comb_single_frame(frames.height, frames.width, &mut col_counts, |y| {
+                frames.row(f, y)
+            })
+        })
         .collect()
 }
 
@@ -156,6 +165,8 @@ pub fn field_match(frames: &Frames) -> FieldMatch {
     }
 
     let interior = n - 2;
+    let (_, cols) = block_grid(frames.height, frames.width);
+    let mut col_counts = vec![0i32; cols];
     let mut counts: [Vec<i32>; 5] = std::array::from_fn(|_| vec![0; interior]);
     for (k, &(top_src, bot_src)) in MATCH_SOURCES.iter().enumerate() {
         for (j, slot) in counts[k].iter_mut().enumerate() {
@@ -169,7 +180,7 @@ pub fn field_match(frames: &Frames) -> FieldMatch {
                 FieldSource::Cur => j + 1,
                 FieldSource::Next => j + 2,
             };
-            *slot = comb_single_frame(frames.height, frames.width, |y| {
+            *slot = comb_single_frame(frames.height, frames.width, &mut col_counts, |y| {
                 if y & 1 == 0 {
                     frames.row(f_top, y)
                 } else {
@@ -773,7 +784,29 @@ pub fn window_metrics(frames: &Frames) -> WindowMetrics {
     };
     let bp = blend_period_from_runs(&runs);
     let idet = idet_score(&active);
-    let comb_counts = comb(&active);
+    // Reuse `c` match comb counts for interior frames 1..n-1 instead of recomputing them.
+    let comb_counts = if active.count >= 3 {
+        let (_, cols) = block_grid(active.height, active.width);
+        let mut col_counts = vec![0i32; cols];
+        let mut out = Vec::with_capacity(active.count);
+        out.push(comb_single_frame(
+            active.height,
+            active.width,
+            &mut col_counts,
+            |y| active.row(0, y),
+        ));
+        out.extend_from_slice(&fm.comb_by_kind[0]);
+        let last = active.count - 1;
+        out.push(comb_single_frame(
+            active.height,
+            active.width,
+            &mut col_counts,
+            |y| active.row(last, y),
+        ));
+        out
+    } else {
+        comb(&active)
+    };
     let blocks = total_blocks(active.height, active.width);
     WindowMetrics {
         crop_rows: (top, bottom),

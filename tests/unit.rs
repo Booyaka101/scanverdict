@@ -697,3 +697,69 @@ fn recommend_and_hybrid_segments() {
     assert!(fb_rec.is_noop());
     assert!(fb_rec.vapoursynth.contains("havsfunc==33"));
 }
+
+#[test]
+fn ratio_and_hardening_regressions() {
+    use scanverdict::ratio::format_g;
+    use scanverdict::verify::verify;
+
+    // Ratio edge cases: negative den, i64::MIN, malformed decimal, long decimal, large multiply.
+    assert_eq!(Ratio::new(6, -4), Ratio::new(-3, 2));
+    let min_r = Ratio::new(i64::MIN, 2);
+    assert_eq!(min_r.den, 1);
+    assert_eq!(Ratio::parse_ffprobe(Some("29.-5")), Ratio::zero());
+    assert_eq!(Ratio::parse_ffprobe(Some("0/0")), Ratio::zero());
+    let long_dec = Ratio::parse_ffprobe(Some("29.97002997002997002997"));
+    assert!((long_dec.as_f64() - 29.97002997).abs() < 1e-5);
+    let prod = Ratio::new(30000, 1001) * Ratio::new(4, 5);
+    assert_eq!(prod, Ratio::new(24000, 1001));
+
+    // format_g parity cases (verified against Python's %g / :.3g).
+    assert_eq!(format_g(0.0, 6), "0");
+    assert_eq!(format_g(25.0, 6), "25");
+    assert_eq!(format_g(29.97, 6), "29.97");
+    assert_eq!(format_g(23.976, 3), "24");
+    assert_eq!(format_g(29.97, 3), "30");
+    assert_eq!(format_g(25.0, 3), "25");
+    assert_eq!(format_g(1_000_000.0, 6), "1e+06");
+    assert_eq!(format_g(0.00001, 6), "1e-05");
+
+    // Frames::crop_rows clamps out-of-range coordinates safely.
+    let mv = moving(3, 4);
+    let clamped = mv.crop_rows(HEIGHT + 10, HEIGHT + 20);
+    assert_eq!(clamped.height, 0);
+    assert_eq!(clamped.data.len(), 0);
+
+    // window_metrics comb reuse matches comb(&active) exactly.
+    let wm = window_metrics(&mv);
+    let (top, bottom) = wm.crop_rows;
+    let active = mv.crop_rows(top, bottom);
+    assert_eq!(wm.comb, comb(&active));
+
+    // sampler::plan rejects zero/negative fps cleanly.
+    let bad_p = make_probe(
+        Ratio::zero(),
+        Ratio::zero(),
+        "bad.mkv",
+        10.0,
+        480,
+        "progressive",
+    );
+    assert!(plan(&bad_p, 4, 30, false).is_err());
+
+    // verify handles empty starts without NaN.
+    let ntsc = Ratio::new(30000, 1001);
+    let p = make_probe(ntsc, ntsc, "x.mkv", 60.0, 480, "progressive");
+    let v = make_verdict(TELECINE_3_2, Some("tff"), false, vec![], vec![]);
+    let rec = recommend(&v, &p);
+    let empty_plan = Plan {
+        starts: vec![],
+        frames_per_window: 120,
+        requested_windows: 0,
+        window_seconds: 4.0,
+        contiguous: false,
+        note: None,
+    };
+    let ver = verify(&p, &empty_plan, &v, &rec);
+    assert!(!ver.ran);
+}

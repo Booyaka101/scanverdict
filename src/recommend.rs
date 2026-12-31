@@ -281,13 +281,16 @@ fn hybrid_ntsc_filters(field_order: Option<&str>) -> Vec<String> {
     ]
 }
 
-fn vapoursynth_hybrid_ntsc(path: &str, field_order: Option<&str>) -> String {
-    let order_bit = if field_order == Some("bff") { 0 } else { 1 };
-    let order_note = if order_bit == 0 {
-        "0 = bottom field first"
+fn field_order_meta(field_order: Option<&str>) -> (u8, &'static str) {
+    if field_order == Some("bff") {
+        (0, "0 = bottom field first")
     } else {
-        "1 = top field first"
-    };
+        (1, "1 = top field first")
+    }
+}
+
+fn vapoursynth_hybrid_ntsc(path: &str, field_order: Option<&str>) -> String {
+    let (order_bit, order_note) = field_order_meta(field_order);
     format!(
         "# Hybrid NTSC (24p telecine + 30p/30i) two-pass VFR IVTC via vapoursynth-tivtc.\n\
          # Install plugin: vsrepo install tivtc  (or: pip install vapoursynth-tivtc)\n\
@@ -363,12 +366,7 @@ fn segment_vs_lines(
 }
 
 fn vapoursynth_splice(path: &str, segs: &[Segment], field_order: Option<&str>, fps: f64) -> String {
-    let order_bit = if field_order == Some("bff") { 0 } else { 1 };
-    let order_note = if order_bit == 0 {
-        "0 = bottom field first"
-    } else {
-        "1 = top field first"
-    };
+    let (order_bit, order_note) = field_order_meta(field_order);
     let needs_srestore = segs.iter().any(|s| s.label == FIELD_BLENDED);
     let mut header_lines = vec![
         "# Segment-by-segment VapourSynth splice from --full scan.",
@@ -413,12 +411,7 @@ fn vapoursynth(
     verdict: &FileVerdict,
     probe_info: &Probe,
 ) -> String {
-    let order_bit = if field_order == Some("bff") { 0 } else { 1 };
-    let order_note = if order_bit == 0 {
-        "0 = bottom field first"
-    } else {
-        "1 = top field first"
-    };
+    let (order_bit, order_note) = field_order_meta(field_order);
     let head = vs_source(path, "");
 
     match label {

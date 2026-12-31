@@ -155,12 +155,14 @@ pub fn probe(path: &str) -> Result<Probe, ScanverdictError> {
 
     let r = Ratio::parse_ffprobe(st.get("r_frame_rate").and_then(Value::as_str));
     let a = Ratio::parse_ffprobe(st.get("avg_frame_rate").and_then(Value::as_str));
-    if r.is_zero() && a.is_zero() {
+    let r_pos = r.num > 0;
+    let a_pos = a.num > 0;
+    if !r_pos && !a_pos {
         return Err(ScanverdictError::msg(format!(
             "{path}: ffprobe reports no frame rate; cannot sample"
         )));
     }
-    let eff = if !r.is_zero() { r } else { a };
+    let eff = if r_pos { r } else { a };
     if duration <= 0.0 {
         if let Some(nf) = nb_frames {
             if eff.as_f64() > 0.0 {
@@ -174,8 +176,8 @@ pub fn probe(path: &str) -> Result<Probe, ScanverdictError> {
         )));
     }
 
-    let r_final = if !r.is_zero() { r } else { a };
-    let a_final = if !a.is_zero() { a } else { r };
+    let r_final = if r_pos { r } else { a };
+    let a_final = if a_pos { a } else { r };
 
     Ok(Probe {
         path: path.to_string(),

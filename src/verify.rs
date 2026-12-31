@@ -171,6 +171,9 @@ pub fn verify(
     let crop = crop_for(probe_info);
     let span = layout.frames_per_window as f64 / probe_info.fps();
     let starts = pick_starts(&layout.starts, VERIFY_WINDOWS);
+    if starts.is_empty() {
+        return Verification::skipped("no windows to verify");
+    }
 
     let mut before_sum = 0.0_f64;
     let mut after_sum = 0.0_f64;
@@ -181,6 +184,13 @@ pub fn verify(
     let clean_filters = [crop.filter()];
     let mut fixed_filters = rec.filters.clone();
     fixed_filters.push(crop.filter());
+
+    let decode_failed = |exc: crate::ffmpeg::ScanverdictError| {
+        let mut v = Verification::skipped(format!("could not run the chain: {exc}"));
+        v.problems
+            .push("the verification pass failed, so this verdict is unproven".to_string());
+        v
+    };
 
     for &start in &starts {
         let clean = match decode(
@@ -193,12 +203,7 @@ pub fn verify(
             Some(span),
         ) {
             Ok(f) => f,
-            Err(exc) => {
-                let mut v = Verification::skipped(format!("could not run the chain: {exc}"));
-                v.problems
-                    .push("the verification pass failed, so this verdict is unproven".to_string());
-                return v;
-            }
+            Err(exc) => return decode_failed(exc),
         };
         let rows = active_rows(&clean, 16);
         let fixed = match decode(
@@ -211,12 +216,7 @@ pub fn verify(
             Some(span),
         ) {
             Ok(f) => f,
-            Err(exc) => {
-                let mut v = Verification::skipped(format!("could not run the chain: {exc}"));
-                v.problems
-                    .push("the verification pass failed, so this verdict is unproven".to_string());
-                return v;
-            }
+            Err(exc) => return decode_failed(exc),
         };
         let (b_mean, b_blocks) = mean_comb(&clean, rows);
         let (a_mean, _) = mean_comb(&fixed, rows);

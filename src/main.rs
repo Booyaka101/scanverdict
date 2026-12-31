@@ -285,12 +285,12 @@ fn analyse(path: &str, cli: &Cli) -> Result<Report, ScanverdictError> {
                     let cur_first = window.frames.frame(0);
                     let (a_slice, b_slice, eff_h) = match wv.evidence.as_ref().map(|e| e.crop_rows)
                     {
-                        Some([top, bottom]) => (
+                        Some([top, bottom]) if top < bottom && bottom <= h => (
                             &prev_frame[top * w..bottom * w],
                             &cur_first[top * w..bottom * w],
                             bottom - top,
                         ),
-                        None => (prev_frame.as_slice(), cur_first, h),
+                        _ => (prev_frame.as_slice(), cur_first, h),
                     };
                     let (is_cut, seam_mad) =
                         is_scene_cut_pair(a_slice, b_slice, eff_h, w, prev_med.max(cur_med));

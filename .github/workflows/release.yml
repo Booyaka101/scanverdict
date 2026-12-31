@@ -50,7 +50,8 @@ jobs:
           cp "${{ matrix.bin }}" "dist-bin/${{ matrix.asset }}"
           chmod +x "dist-bin/${{ matrix.asset }}" || true
           "./dist-bin/${{ matrix.asset }}" --version
-          "./dist-bin/${{ matrix.asset }}" missing.mkv && exit 1 || test $? -eq 1
+          "./dist-bin/${{ matrix.asset }}" --help >/dev/null
+          "./dist-bin/${{ matrix.asset }}" --json --csv x.mkv && exit 1 || test $? -eq 2
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist-bin/${{ matrix.asset }}

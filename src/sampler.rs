@@ -79,6 +79,12 @@ pub fn plan(
     full: bool,
 ) -> Result<Plan, ScanverdictError> {
     let fps = p.fps();
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(ScanverdictError::msg(format!(
+            "{}: invalid frame rate; cannot sample",
+            p.path
+        )));
+    }
     let span = if full {
         p.duration
     } else {

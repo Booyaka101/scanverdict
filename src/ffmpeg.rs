@@ -86,10 +86,12 @@ impl Frames {
 
     /// Crop rows `[top..bottom)` across all frames into a contiguous buffer.
     pub fn crop_rows(&self, top: usize, bottom: usize) -> Self {
+        let top = top.min(self.height);
+        let bottom = bottom.min(self.height).max(top);
         if top == 0 && bottom == self.height {
             return self.clone();
         }
-        let new_h = bottom.saturating_sub(top);
+        let new_h = bottom - top;
         let mut out = Vec::with_capacity(self.count * new_h * self.width);
         let row_start = top * self.width;
         let row_end = bottom * self.width;
@@ -209,7 +211,12 @@ fn run_with_timeout(argv: &[String], timeout_secs: f64) -> Result<CmdOutput, Sca
         buf
     });
 
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.1));
+    let safe_timeout = if timeout_secs.is_finite() {
+        timeout_secs.max(0.1)
+    } else {
+        120.0
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(safe_timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -266,7 +273,7 @@ pub fn gray_frames(
     timeout_secs: f64,
 ) -> Result<Frames, ScanverdictError> {
     let mut out = run_with_timeout(argv, timeout_secs)?;
-    let stride = height * width;
+    let stride = height.checked_mul(width).unwrap_or(0);
     let count = out.stdout.len().checked_div(stride).unwrap_or(0);
     if count == 0 {
         let detail = String::from_utf8_lossy(&out.stderr);
